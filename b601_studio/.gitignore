@@ -1,0 +1,22 @@
+# Runtime audit logs & flight blackbox dumps
+logs/
+*.jsonl
+*.jsonl.*
+blackbox_*.json
+
+# Python / Node build artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+rust_core/target/
+
+backend/contact_kernel.dll
+
+# Local calibration and environment
+/calibration.json
+.env
+.env.*
+!.env.example
+rt_shm.bin

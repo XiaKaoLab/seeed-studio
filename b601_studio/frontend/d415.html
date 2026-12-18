@@ -1,0 +1,38 @@
+<!-- D415 tabletop explorer. Created on 2026-12-18
+@author: https://github.com/Linmoqian -->
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B601-RS · 四维时空感知</title>
+<style>
+:root{--canvas:#f3f4f1;--ink:#161917;--accent:#4c7816;--paper:#fff;--gap:14px;--radius:14px;--night:#14201f;--lime:#b9d51e;--muted:#596561;--line:#dfe5df;--orbit:#ffab63;--mark:#36e6cd}
+*{box-sizing:border-box}body{margin:0 auto;max-width:1750px;padding:2vw;background:var(--canvas);color:var(--ink);font:14px system-ui}
+header,nav,footer{display:flex;gap:10px;align-items:center;flex-wrap:wrap}h1{font-size:24px;margin:4px 0 14px}small{color:var(--accent);letter-spacing:2px;font-weight:700}
+header>div{margin-right:auto}button,select{color:var(--ink);background:var(--paper);padding:9px 12px;border:1px solid var(--line);border-radius:var(--radius);cursor:pointer}
+button[aria-pressed=true],#pause{background:var(--ink);color:var(--paper)}
+main{display:grid;grid-template-columns:1.8fr 1fr;gap:var(--gap);margin:12px 0}
+#cloud,figure,footer,article{overflow:hidden;position:relative;border-radius:var(--radius);margin:0;background:var(--paper)}
+#cloud{background:var(--night);min-height:340px}#cloud canvas{position:absolute;inset:0;width:100%;height:100%}
+aside{display:grid;gap:var(--gap);align-content:center}figure canvas{width:100%;display:block;cursor:crosshair}
+label,#hud{position:absolute;top:10px;left:12px;background:var(--night);color:var(--paper);padding:6px 10px;border-radius:var(--radius);pointer-events:none}
+#hud{z-index:2;color:var(--lime)}
+#trail{pointer-events:none;z-index:1}#hint{z-index:2;position:absolute;left:16px;bottom:12px;color:var(--paper);pointer-events:none;z-index:2}
+#objects{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;margin:12px 0}
+article span{display:block}article span:last-child{color:var(--accent)}article,footer{padding:14px}article b{display:block;margin-bottom:7px}
+output,#stats,#hud,article span{font:13px/1.6 Consolas,monospace;font-variant-numeric:tabular-nums}
+#stats{margin:6px 0;color:var(--muted)}footer{justify-content:space-between}p{color:var(--muted);font-size:13px}
+@media(max-width:760px){main{grid-template-columns:1fr}aside{grid-template-columns:1fr 1fr}body{padding:12px}}
+</style>
+<header><div><small>B601-RS　/　D415 RGB-D</small><h1>四维时空感知</h1></div>
+<select id="quality"><option value="2">均衡 · 2×</option><option value="1">全分辨率</option><option value="4">流畅 · 4×</option></select>
+<button id="reset">重置视角</button><button id="pause">暂停预览</button></header>
+<nav><button data-mode="0" aria-pressed="true">彩色点云</button><button data-mode="1">桌面高亮</button><button data-mode="2">桌上前景</button><button data-mode="3">识别目标</button><button id="traces" aria-pressed="true">运动轨迹</button><button id="envelope" aria-pressed="true">预测椭球</button></nav>
+<div id="stats">正在读取相机</div>
+<main><div id="cloud"><div id="hud">等待点云</div><div id="hint">拖动旋转 · 滚轮缩放 · 右键平移</div></div>
+<aside><figure><canvas width="848" height="480"></canvas><label>RGB</label></figure>
+<figure><canvas width="848" height="480"></canvas><label>对齐深度</label></figure></aside></main>
+<footer><b>RANSAC 桌面</b><output id="plane">等待拟合</output></footer>
+<div id="objects"></div>
+<footer><b>单点测距</b><output id="probe">点击右侧彩色或深度画面</output></footer>
+<p>青色实线为最近 1 秒观测，黄绿虚线为 100 ms 匀速预测。橙色椭球为IMM 匀速与加速模型的 +100 ms 观测范围。积累 20 次后按近期误差调整尺度，目标覆盖 95%，无覆盖保证。命中数按后续插值观测统计。编号仅在本次连接有效。<br>误差 P90 对比预测与后续插值观测，最近最多 60 次，间隔超过 75 ms 重新统计。该数值不代表绝对定位精度。<br>相机坐标 XYZ（mm）· X 向右，Y 向下，Z 向前。类别为视觉候选，坐标为可见表面中位数，高度为相对桌面的第 95 百分位。仅 2D 表示深度不足。未标定到机械臂基座。</p>
+<script type="importmap">{"imports":{"three":"/three/three.module.js"}}</script>
+<script type="module" src="/viewer.js"></script></html>
