@@ -116,6 +116,17 @@ def decode_imm_packets(packets: list[bytes]) -> list[dict[str, float]]:
     return rows
 
 
+def check_window(line: bytes, packets: list[bytes]) -> None:
+    """Report transport gaps without filling or accepting incomplete windows."""
+    fields = line.split()
+    if fields[:3] != [b"VEND", b"40", b"1"]:
+        raise RuntimeError(f"Invalid count or unverified shutdown: {line!r}")
+    seq = [p[3] for p in packets if len(p) == IMM_PACKET.size and p[:3] == b"P6B"]
+    if len(packets) != 40 or seq != list(range(40)):
+        missing = sorted(set(range(40)).difference(seq))
+        raise RuntimeError(f"PHY6 incomplete or out of order: received={len(packets)} missing={missing}")
+
+
 def capture() -> Path:
     info = verify(binary=True)
     if info["timeout_raw"] != [REPAIR_RAW]*7 or info["run_mode"] != [0]*7:
@@ -146,10 +157,7 @@ def capture() -> Path:
             port.write(packet(7))
     line = bytes(buf.splitlines()[0])
     print(line.decode(),len(packets))
-    if line.split()[1:3] != [b"40",b"1"] or len(packets)!=40:
-        raise RuntimeError("Incomplete capture or unverified shutdown")
-    if packets[0][:3]!=b"P6B":
-        raise ValueError("Expected PHY6")
+    check_window(line, packets)
     rows = decode_imm_packets(packets)
     path = Path(__file__).resolve().parents[1]/"logs"/"t2can"/f"spd6-{time.time_ns()}.json"
     path.write_text(json.dumps(dict(version="PHY6",preflight_rad=info["position_rad"],rows=rows,packets=[x.hex() for x in packets])),encoding="utf8")

@@ -10,6 +10,18 @@ import subprocess
 import pytest
 
 
+def test_phy6_transport_gap() -> None:
+    from b601_studio.backend.t2can_speed import IMM_PACKET, check_window
+    packets = [b"P6B" + bytes([i]) + bytes(IMM_PACKET.size-4) for i in range(40)]
+    check_window(b"VEND 40 1 400000", packets)
+    with pytest.raises(RuntimeError, match="shutdown"):
+        check_window(b"VEND 40 0 400000", packets)
+    with pytest.raises(RuntimeError, match=r"missing=\[13\]"):
+        check_window(b"VEND 40 1 400000", packets[:13]+packets[14:])
+    with pytest.raises(RuntimeError, match="order"):
+        check_window(b"VEND 40 1 400000", packets[::-1])
+
+
 def test_verify_stop_priority_and_deadlines(tmp_path: Path) -> None:
     gcc = shutil.which("gcc")
     if not gcc:
