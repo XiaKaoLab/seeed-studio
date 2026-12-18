@@ -553,6 +553,23 @@ body,
 }
 
 /* ── De-boxed Hairline Joint List (7 Axes Fit Comfortably) ───────── */
+.pose-plan {
+  background: var(--surface-muted);
+  padding: 8px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-md);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.pose-plan > button { width: 100%; border: 0; background: transparent; cursor: pointer; color: var(--ink); }
+.pose-plan a, .pose-plan button span { color: var(--accent); }
+.pose-stage { position: relative; height: 176px; overflow: hidden; border-radius: var(--radius-sm); margin: 8px 0; }
+.pose-stage .viewport { position: absolute; }
+.pose-stage > span { position: absolute; top: 6px; left: 8px; z-index: 2; pointer-events: none; }
+.pose-plan .pose-grid, .pose-values { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 8px; }
+.pose-grid button[aria-pressed=true] { background: var(--accent); color: var(--surface-solid); }
+.pose-plan p { margin: 8px 0 0; }
+
 .joint-list {
   display: flex;
   flex-direction: column;

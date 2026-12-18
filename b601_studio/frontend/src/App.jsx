@@ -326,6 +326,7 @@ export default function App() {
       >
         {activeView === "MIT_JOINT" && (
           <JointMitPanel
+            urdf={robotModel?.urdf}
             presets={robotModel?.presets ?? {}}
             telemetry={telemetry}
             onMitChange={sendMitThrottled}

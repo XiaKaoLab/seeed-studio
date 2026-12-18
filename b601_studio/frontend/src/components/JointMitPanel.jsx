@@ -1,4 +1,8 @@
+// Joint controls and isolated calibration preview.
+// Created on 2026-12-18
+// @author: https://github.com/Linmoqian
 import { useState } from "react";
+import CalibrationPoses from "./CalibrationPoses.jsx";
 import { apiPost } from "../api.js";
 import {
   IconArrowUp,
@@ -200,7 +204,7 @@ function JointCard({ joint, onMitChange, onToast }) {
   );
 }
 
-export default function JointMitPanel({ presets, telemetry, onMitChange, onToast }) {
+export default function JointMitPanel({ urdf, presets, telemetry, onMitChange, onToast }) {
   const joints = telemetry?.joints ?? [];
   const gravFf = telemetry?.gravity?.feedforward ?? true;
 
@@ -254,6 +258,8 @@ export default function JointMitPanel({ presets, telemetry, onMitChange, onToast
         })}
       </div>
 
+      {urdf && telemetry?.bus?.virtual === true && !telemetry.estop &&
+        <CalibrationPoses urdf={urdf} />}
       <div className="joint-list">
         {joints.map((j) => (
           <JointCard key={j.can_id} joint={j} onMitChange={onMitChange} onToast={onToast} />

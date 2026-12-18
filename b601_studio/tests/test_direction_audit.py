@@ -3,23 +3,38 @@
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from b601_studio.backend.direction_audit import search, summarize
+from b601_studio.backend.config import ARM_JOINTS, SOFT_LIMIT_MARGIN_RAD
 from b601_studio.backend.kinematics import B601Kinematics, load_b601_urdf
 
 
+@pytest.mark.parametrize("planned", [False, True])
 @pytest.mark.parametrize("signs", [[-1, 1, -1, 1, 1, -1], [1, -1, 1, -1, -1, 1]])
-def test_offline_signs(signs: list[int]) -> None:
+def test_offline_signs(signs: list[int], planned: bool) -> None:
     kin = B601Kinematics(load_b601_urdf())
     rng = np.random.default_rng(28)
     rows = []
     mount = np.eye(4)
     mount[:3, 3] = [35, 18, 74]
     board = np.eye(4)
-    for i in range(12):
-        q = rng.normal([0, .6, .9, 0, 0, 0], .15)
+    if planned:
+        path = Path(__file__).resolve().parents[1]/"frontend/src/calibrationPoses.json"
+        plan = json.loads(path.read_text(encoding="utf8"))
+        assert plan["purpose"] == "simulation_preview_only"
+        poses = np.array([p["q_rad"] for p in plan["poses"]])
+        assert poses.shape == (9, 6)
+        for axis, col in zip(ARM_JOINTS, poses.T, strict=True):
+            assert axis.lower + SOFT_LIMIT_MARGIN_RAD <= col.min()
+            assert col.max() <= axis.upper - SOFT_LIMIT_MARGIN_RAD
+    else:
+        poses = rng.normal([0, .6, .9, 0, 0, 0], .15, (12, 6))
+    for i, q in enumerate(poses):
         t = kin.forward_kinematics(q).tcp_transform.copy()
         t[:3, 3] *= 1000
         if not i:
