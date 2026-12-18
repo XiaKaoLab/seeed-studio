@@ -1,0 +1,69 @@
+# Verify host feedback timing, isolation and allowed USB opcodes.
+# Created on 2026-12-18
+# @author: https://github.com/Linmoqian
+from __future__ import annotations
+
+import struct
+from typing import cast
+
+import pytest
+import serial
+
+from b601_studio.backend.bus.t2can_feedback import FeedbackLink
+from b601_studio.backend.coupled_filter import ArmFilter
+from b601_studio.backend.host_feedback import run
+from b601_studio.backend.t2can_binary import FRAME, checksum
+from b601_studio.backend.t2can_verify import packet
+
+
+class Port:
+    def __init__(self) -> None:
+        self.commands: list[int] = []
+        self.reply = b""
+        self.step = 4300
+
+    def read_until(self) -> bytes:
+        if not self.commands:
+            return b"BIN2 B601 VERIFY1 LOCKED 1000000 A=OK\n"
+        return b"PROBE internal=1 issued=1 match=1\n"
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self.reply)
+
+    def read(self, n: int) -> bytes:
+        data, self.reply = self.reply[:n], self.reply[n:]
+        return data
+
+    def write(self, data: bytes) -> int:
+        if data == packet(0):
+            self.commands.append(0)
+            return len(data)
+        magic, op, comp, seq, crc = struct.unpack("<4sBBIH", data)
+        assert magic == b"BRQ2" and comp == op ^ 255 and crc == checksum(data[:-2])
+        assert op in range(1, 5)
+        self.commands.append(op)
+        payload = struct.pack("<7I", *([6000 if op == 4 else 0]*7))
+        body = FRAME.pack(b"BRS2", op-1, 7, 7, 0, seq, len(self.commands)*self.step, 3300, payload, 0)[:-2]
+        self.reply = body + struct.pack("<H", checksum(body))
+        return len(data)
+
+
+def test_query_only() -> None:
+    port = Port()
+    link = FeedbackLink(cast(serial.Serial, port))
+    result = run(link, 4, ArmFilter(False))
+    assert port.commands == [0, 1, 3, 4, 2, 2, 2, 2]
+    assert result["p50_p99"]["gap_us"] == [4300, 4300]
+    assert len(result["rows"][0]["state"]) == 18
+    link.timeout_raw[0] = 0
+    with pytest.raises(ValueError, match="configuration"):
+        run(link, 4, ArmFilter(False))
+    assert len(port.commands) == 8
+
+
+def test_stale_window() -> None:
+    port = Port()
+    port.step = 15000
+    with pytest.raises(ValueError, match="Stale"):
+        run(FeedbackLink(cast(serial.Serial, port)), 4, ArmFilter(False))
