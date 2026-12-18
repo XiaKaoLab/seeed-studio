@@ -1,0 +1,20 @@
+[package]
+name = "b601_rs_core"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic Rust real-time CAN 2.0B codec, SafetyGuard, and 500 Hz control kernel for Seeed B601-RS"
+
+[lib]
+name = "b601_rs_core"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "=0.27.1", optional = true, features = ["abi3-py311", "extension-module"] }
