@@ -198,7 +198,10 @@ def get_state(after_seq: int = 0) -> dict[str, Any]:
 
 @app.post("/api/enable")
 def enable_all() -> dict[str, Any]:
-    return controller.enable_all()
+    try:
+        return controller.enable_all()
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/disable")
@@ -221,7 +224,10 @@ def set_mode(req: ModeRequest) -> dict[str, Any]:
 
 @app.post("/api/joints/{can_id}/enable")
 def enable_joint(can_id: int) -> dict[str, Any]:
-    return controller.enable_joint(can_id)
+    try:
+        return controller.enable_joint(can_id)
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/joints/{can_id}/disable")

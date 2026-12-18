@@ -7,7 +7,24 @@ import argparse
 import json
 import time
 import serial
+from .protocol.robstride import CanFrame, decode_active_report
 from .t2can_verify import BatchReader, REPAIR_RAW, packet, verify, wait_line
+
+
+def describe_fault(line: str) -> str:
+    """Keep raw firmware evidence, including failures on the first sample."""
+    if not line.startswith("J6OBS FAULT "):
+        return line
+    try:
+        fields = dict(token.split("=", 1) for token in line.split()[2:])
+        if fields["code"] != "2" or int(fields["id"], 16) != 0x180006ff:
+            return line
+        frame = CanFrame(0x180006ff, bytes.fromhex(fields["data"]), direction="RX")
+        st = decode_active_report(frame, "rs-00")
+        return (f"{line} J6 q_rad={st.position:.6f} dq_rad_s={st.velocity:.6f} "
+                f"tau_nm={st.torque:.6f} temp_c={st.temperature:.1f}")
+    except (KeyError, ValueError):
+        return line
 
 
 def parse_ack(line: str) -> dict[str, int]:
@@ -59,7 +76,7 @@ def observe(case: str) -> dict[str, int]:
         finally:
             port.write(packet(7))
     if line.startswith("J6OBS FAULT"):
-        raise RuntimeError(line)
+        raise RuntimeError(describe_fault(line))
     fields = ("state","ticks","frames","elapsed_us","max_gap_us","reports_off","motion_tx")
     result = dict(zip(fields,map(int,line.split()[1:]),strict=True))
     if result["reports_off"] != 1 or result["motion_tx"] or result["state"] != expected or not result["ticks"]:

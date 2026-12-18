@@ -200,6 +200,7 @@ class B601Controller:
         self.kin = B601Kinematics(self.urdf)
         self.safety = SafetyGuard(profile=SafetyProfile.SAFE_DEBUG)
         self.calibration = CalibrationStore(path=calibration_path)
+        self._simulation_calibration = self.calibration
         self.stage3 = Stage3Bench(initial_scales=self.calibration.gravity_scales)
         self.dynamics = DynamicsCompensator()
         self.collision = CollisionAvoidance()
@@ -427,14 +428,37 @@ class B601Controller:
             )
             return self.safety.status_dict()
 
+    def _check_enable(self, *, single: bool) -> None:
+        if self.bus.is_virtual:
+            return
+        if self.estop_active:
+            raise PermissionError("真机急停已锁存，禁止通过使能解除")
+        if single:
+            raise PermissionError("真机单轴使能必须使用带停止看门狗的专用点动通道")
+        if not self.calibration.stage2_gate_report()["ready_for_stage3"]:
+            raise PermissionError("真机逐轴标定及联锁验证尚未完成")
+        if self.mode != ControlMode.IDLE or self.safety.profile != SafetyProfile.SAFE_DEBUG:
+            raise PermissionError("真机使能前须处于 IDLE 和 SAFE_DEBUG")
+        if not self.bus.is_connected or any(j.faults or j.motor_mode != "RESET" for j in self.joints):
+            raise PermissionError("真机未连接或关节未全部处于无故障 RESET")
+
+    def _enable_checked(self, j: JointControlState) -> None:
+        try:
+            ok = self._send_and_read_status(encode_enable_frame(self.host_id, j.can_id), j)
+            if not ok or j.motor_mode != "RUN" or j.faults:
+                raise RuntimeError(f"J{j.can_id} 未收到无故障 RUN 确认")
+        except Exception:
+            self.emergency_stop(f"J{j.can_id} enable acknowledgement failed")
+            raise
+
     def enable_all(self) -> dict[str, Any]:
         with self._lock:
             if self._jog_axis is not None:
                 raise PermissionError("End the commissioning jog before enabling all axes")
+            self._check_enable(single=False)
             self.estop_active = False
             for j in self.joints:
-                frame = encode_enable_frame(self.host_id, j.can_id)
-                self._send_and_read_status(frame, j, periodic=False)
+                self._enable_checked(j)
             self._bumpless_sync()
             self.safety.mark_active()
             if self.mode == ControlMode.IDLE:
@@ -467,11 +491,18 @@ class B601Controller:
             self.mode = ControlMode.IDLE
             self._jog_axis = None
             self.safety.mark_idle()
+            unconfirmed = []
             for j in self.joints:
                 frame = encode_disable_frame(self.host_id, j.can_id, clear_fault=False)
-                self._send_and_read_status(frame, j, periodic=False)
-            self.logger.log_event("CRITICAL", "emergency_stop", {"reason": trip_reason})
-            if not self.calibration.interlocks_verified:
+                try:
+                    ok = self._send_and_read_status(frame, j, periodic=False)
+                except Exception:
+                    ok = False
+                if not ok or j.motor_mode != "RESET":
+                    unconfirmed.append(j.can_id)
+            self.logger.log_event("CRITICAL", "emergency_stop", {
+                "reason": trip_reason, "unconfirmed_ids": unconfirmed})
+            if self.bus.is_virtual and not unconfirmed and not self.calibration.interlocks_verified:
                 self.calibration.interlocks_verified = True
                 self.calibration.save()
             dump_file = self.logger.trigger_blackbox_dump(
@@ -481,7 +512,8 @@ class B601Controller:
                 safety_status=self.safety.status_dict(),
             )
             return {
-                "ok": True,
+                "ok": not unconfirmed,
+                "unconfirmed_ids": unconfirmed,
                 "estop": True,
                 "reason": trip_reason,
                 "blackbox_file": dump_file,
@@ -492,8 +524,9 @@ class B601Controller:
             j = self._joint_by_id(can_id)
             if self._jog_axis is not None:
                 raise PermissionError("End the commissioning jog before enabling another axis")
+            self._check_enable(single=True)
             self.estop_active = False
-            self._send_and_read_status(encode_enable_frame(self.host_id, can_id), j, periodic=False)
+            self._enable_checked(j)
             j.q_des = j.q_actual
             j.q_cmd_filtered = j.q_actual
             j.dq_des = 0.0
@@ -824,6 +857,21 @@ class B601Controller:
                 "rx": inspect_frame(rx, model_map) if rx is not None else None,
             }
 
+    def _select_calibration(self, virtual: bool) -> None:
+        store = self._simulation_calibration
+        if not virtual:
+            path = store.path
+            store = CalibrationStore(path=path.with_name(path.stem + ".physical.json"))
+            # A reconnect may be a different arm. Never inherit session evidence.
+            store.interlocks_verified = False
+            for joint in store.joints.values():
+                joint.uuid = None
+                joint.can_timeout_ms = None
+                joint.direction_verified = False
+                joint.zero_verified = False
+        self.calibration = store
+        self.stage3 = Stage3Bench(initial_scales=store.gravity_scales)
+
     def switch_bus(
         self,
         interface: str,
@@ -848,6 +896,7 @@ class B601Controller:
             # Reset to SAFE_DEBUG whenever switching bus interfaces
             self.safety.set_profile(SafetyProfile.SAFE_DEBUG)
 
+            self._select_calibration(interface == "virtual")
             if interface == "virtual":
                 new_bus: CanTransport = VirtualRobstrideBus(
                     initial_pose=PRESET_POSES["home"]["joints"]
