@@ -4,6 +4,9 @@
 use super::{feedback::FeedbackV1, mat3_vec, vec_add, vec_sub};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
+#[path = "coupled.rs"]
+mod coupled;
+
 type V = [f64; 3];
 type Q = [f64; 6];
 type M = [Q; 6];
@@ -59,6 +62,7 @@ fn solve(l: &M, mut b: Q) -> Q {
     b
 }
 
+#[derive(Clone)]
 #[pyclass(frozen)]
 pub(crate) struct MultibodyV1 {
     geometry: FeedbackV1,
@@ -160,6 +164,9 @@ impl MultibodyV1 {
             axes,
             stop,
         }
+    }
+    fn arm_filter(&self, travel: f64, variance: f64, jerk: f64) -> PyResult<coupled::Arm18> {
+        coupled::Arm18::new(self.clone(), travel, variance, jerk)
     }
     fn terms(&self, q: Q, dq: Q, travel: f64, gravity: f64) -> (M, Q) {
         self.assemble(q, dq, travel, gravity)
