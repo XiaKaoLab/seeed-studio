@@ -1,35 +1,8 @@
----
-description: Seeed Studio reBot Arm B601-RS full engineering standards covering code, latency, safety, performance, interaction, frontend, development stages, naming, and logging/blackbox auditing.
----
-
-# B601-RS Studio 项目工程规范
-
-本项目面向 **Seeed Studio reBot Arm B601-RS**。按 [Seeed 电机规格表](https://wiki.seeedstudio.com/rebot_arm_b601_rs_mit_control/)，供电为 **48 V**，J1–J3 的 RS-06 额定 **11 N·m**、峰值 **36 N·m**，J4–J7 的 RS-00 额定 **5 N·m**、峰值 **14 N·m**。记录电机版本和协议量程时以实物与对应版本手册为准。凡修改 `b601_studio/` 下的前后端代码，均须严格遵守以下九类工程规范，并由 `b601_studio/backend/safety.py`、`telemetry_log.py` 与 `b601_studio/tests/` 强制回归验证。
-
----
-
-## 项目交流与开发汇报风格
-
-始终用简体中文称呼用户为「工程师」，不使用 emoji。语气直接、有干劲，先说最值得关注的结果，再讲技术细节。可以用「安排，工程师！」开场。取得实测突破时，可以说「单步推理干到了 **`X µs`**！」。按任务大小调整篇幅，简单问题直接回答。
-
-- **动手前**说明为什么这样做、准备改哪些模块、采用什么算法、目标是多少、怎么验收。已有基线时给出基线与目标，明确标注预期提升。
-- **开发中**在关键节点主动更新，说明刚改完的文件、构建或测试结果、遇到的瓶颈及下一步。失败时给出具体报错或超标幅度。只汇报实际执行过的操作，不模拟工具日志。
-- **交付时**先用一句话突出核心结果，再按需组织为「实测战绩」「性能对比」「剩余瓶颈」「马上体验」「本次改动文件」。给出可点击的入口、操作路径和关键源码链接。用粗体突出关键数字，用表格展示同条件下的优化前后差异。
-
-### 数据怎么报
-
-- **性能优化**写清测试环境、负载、样本量、计时范围和单位。按需报告均值、中位数、P95、P99、最大值、吞吐量、周期占用率和加速比。区分纯内核、含 FFI 往返及端到端耗时，区分训练求解和含采样、验证、落盘的总耗时。
-- **机器人控制**优先报告目标与实测频率、周期抖动、CAN RTT、跟踪或放置误差、力矩、任务耗时和成功次数／总次数。说明场景、初始姿态和成功判据，单轮结果不外推为稳定成功率。
-- **验证与边界**分别列出 Python、Rust、前端构建和浏览器验证结果，测试写明通过数／总数及耗时。明确区分目标、估算、离线基准、仿真闭环和真机实测。只用可比数据计算提速，缺失项注明未测。未达标时写明实测值、目标、已知原因或待验证假设，以及下一步验证方法。不得为达标放宽安全联锁或测试断言。
-
----
+# B601-RS Studio 真机安全与验收
 
 ## 1. 代码规范（Code Standards）
 
 - **`official_ref/` 只读**：严禁修改官方参考仓库内的 URDF、STL 或 SDK 源码；所有二次开发仅写在 `b601_studio/` 内。
-- **后端单向依赖**：
-  `protocol/`（零硬件依赖、纯位编解码） → `bus/`（CAN 传输抽象，不反向依赖 `controller`） → `kinematics/`（纯 NumPy 数值求解，无状态） → `safety.py`（独立安全护栏与看门狗） + `telemetry_log.py`（非阻塞审计日志与黑匣子） → `controller.py` → `server.py`。
-- **Python 规范**：Python 3.11+，所有模块启用 `from __future__ import annotations` 并提供完整类型标注；公共协议常量统一收敛于 `config.py` 与 `protocol/robstride.py`，禁止魔法数字散落。
 - **变更验证门禁**：任何涉及 CAN 协议、安全策略、运动学、控制环或日志黑匣子的修改，必须同步更新并全部通过 `pytest b601_studio/tests -v`。
 
 ---
@@ -77,26 +50,15 @@ description: Seeed Studio reBot Arm B601-RS full engineering standards covering 
 
 - **单步控制计算**：`compute_state_bundle` + 7 轴安全滤波 + 黑匣子环形入队 + CAN 编解码，**单步耗时 < 1.5 ms（P99 < 2.0 ms）**；200 Hz 线程内**严禁任何同步磁盘/网络阻塞 I/O**。
 - **逆运动学（IK）**：单次求解 **< 3.0 ms**，可达空间位置误差 **< 1.0 mm**；可操作度 `< 0.003` 自动提高阻尼。
-- **前端 3D 性能**：Three.js 视口稳定 60 FPS；30 Hz 遥测更新不重建场景节点；CAN 日志环形缓冲上限固定（服务端 500 条、前端 80 条）。
 
 ---
 
 ## 5. 交互规则（Interaction Rules）
 
-- **3D 舞台优先与零遮挡**：3D 机械臂视口始终作为主画布（默认机位确保完整机械臂与夹爪落在左侧开放区，不被右侧面板遮挡）；底层 CAN 实验室默认折叠于底部，按需展开。
 - **即时反馈与清晰状态**：任何按钮操作须在 **150 ms** 内给出视觉响应（Toast 或状态徽章变化）；急停、离线、故障态必须有高对比度明确标识并展示具体原因。
 - **高危动作二次确认**：解锁 `FULL_POWER`、执行 `设零 (Type 6)`、切换物理 CAN 总线、清空全部路点，均须经显式二次确认。
 - **断连防误触锁**：WebSocket 断连持续超过 **500 ms** 时，右侧操控面板立即进入只读禁用态并显示离线横幅，防止恢复瞬间误发积压指令。
-- **图标优先与低文字密度**：高频控件优先使用统一 1.8px 线性工业 SVG 图标（`components/Icons.jsx`）搭配极简标签与 `<kbd>` 键位提示，避免大段说明文字；完整说明收进 `title` 悬停提示或 `?` 快捷键浮层。
 - **全局快捷键**：非输入框焦点时支持 `Space` 全臂急停、`E` 全部使能/失能、`1`–`4` 切换模式、`H` 回待机、`R` 重置视角、`G` 重力前馈开关、`K` 记录路点、`P` 播放/停止轨迹、`` ` `` 展开/收起 CAN 实验室、`Esc` 停轨迹/关闭浮层与抽屉、`?` 快捷键速查。
-
----
-
-## 6. 前端规则（Frontend Rules）
-
-- **框架与隔离**：React 19 函数组件 + Hooks；Three.js 渲染、光照与 3D 拖拽逻辑严格隔离在 `frontend/src/scene.js`，通过 `Viewport3D.jsx` 挂载并在卸载时调用 `dispose()`；UI 组件内严禁写运动学公式或拼接 CAN 字节。
-- **亮色极简工业实验室美学**：以亮色低噪实验室画布为主基调（`--canvas: #f3f4f1`、`--ink: #161917`、`--accent: #4c7816`、`--seeed-lime: #b9d51e`），所有颜色、圆角、阴影与间距必须引用 `frontend/src/styles.css` 中的 CSS Design Tokens，禁止散落硬编码色值（预留未来暗色主题扩展能力）。
-- **数据排版**：所有角度、坐标、力矩、电压、延迟与 29 位 CAN Hex 帧必须使用等宽字体（`.mono`）与 `font-variant-numeric: tabular-nums`，杜绝实时刷新时数字抖动。
 - **节流与清理**：关节滑块与 3D IK 拖拽输入必须节流至 **≤ 35 Hz**；所有 `window` 事件监听、定时器与 WebSocket 连接必须在 `useEffect` 清理函数中注销。
 
 ---
@@ -116,22 +78,6 @@ description: Seeed Studio reBot Arm B601-RS full engineering standards covering 
    - 准出条件：真机 7 轴轮询 `< 3.5 ms`、零重力示教无明显漂移、连续运行 10 分钟无异常告警。
 4. **Stage 4 · 具身智能扩展 / 工业 Rust 实时核**
    - 目标：对接 LeRobot 数据采集、视觉伺服或 AI 策略；若需 500–1000 Hz 工业级确定性实时控制，将 `protocol/ + bus/ + safety + 实时闭环` 下沉为 Rust + PyO3 内核（保持上层 API 与 React 前端不变）。
-
----
-
-## 8. 命名规则（Naming Conventions）
-
-- **代码标识符**：Python 模块/函数/变量用 `snake_case`，类用 `PascalCase`，常量用 `UPPER_SNAKE_CASE`；React 组件用 `PascalCase.jsx`，Hooks 用 `useXxx`，JS 工具用 `camelCase.js`；CSS Design Tokens 用 `--kebab-case`。
-- **物理量强制带单位后缀**：凡容易混淆单位的变量、字段或 API 参数，必须显式标注单位后缀：
-  - 角度：`_rad` / `_deg`
-  - 长度/位置：`_m` / `_mm`
-  - 力矩/角速度：`_nm` / `_rad_s`
-  - 时间/频率/温度：`_s` / `_ms` / `_hz` / `_c`
-- **领域统一词表**：
-  - 关节名固定：`joint1`–`joint6`、`gripper`（对应 CAN ID `1`–`7`）。
-  - 控制模式固定：`IDLE`、`MIT_JOINT`、`CARTESIAN_IK`、`GRAVITY_COMP`、`TRAJECTORY`。
-  - 安全档位固定：`SAFE_DEBUG`、`FULL_POWER`。
-  - REST 接口统一：`GET/POST/DELETE /api/<resource>/<action>`（小写短路径）。
 
 ---
 
