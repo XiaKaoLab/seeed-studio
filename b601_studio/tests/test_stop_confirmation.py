@@ -83,6 +83,7 @@ def test_disable_never_claims_partial_success(arm: B601Controller, monkeypatch: 
     assert arm.estop_active and arm.mode is ControlMode.IDLE
     assert not arm.calibration.interlocks_verified
     assert result["unconfirmed_ids"] == ([] if failure in ("fault", "hot") else [2])
+    assert result["reset_ids"] == [j for j in range(1, 8) if j not in result["unconfirmed_ids"]]
     assert result["unsafe_ids"] == ([2] if failure in ("fault", "hot") else [])
     assert result["mechanical_stop_verified"] is False
     assert arm.logger.flush()
@@ -340,7 +341,9 @@ def test_stop_api_reports_partial_failure(arm: B601Controller, monkeypatch: pyte
     from b601_studio.backend import server
     monkeypatch.setattr(server, "controller", arm)
     client = TestClient(server.app)  # No lifespan or background control threads.
-    assert client.post("/api/disable").json()["mechanical_stop_verified"] is False
+    success = client.post("/api/disable").json()
+    assert success["mechanical_stop_verified"] is False
+    assert success["reset_ids"] == list(range(1, 8))
     monkeypatch.setattr(arm.bus, "recv", lambda **kw: None)
     for path in ("/api/estop", "/api/disable", "/api/joints/6/disable", "/api/mode"):
         response = client.post(path, json={"mode": "IDLE"} if path == "/api/mode" else None)
@@ -348,6 +351,7 @@ def test_stop_api_reports_partial_failure(arm: B601Controller, monkeypatch: pyte
         body = response.json()
         assert not body["ok"] and body["estop"]
         assert body["unconfirmed_ids"] == list(range(1, 8))
+        assert body["reset_ids"] == []
         assert "机械停稳未验证" in body["detail"]
 
 

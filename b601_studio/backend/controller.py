@@ -581,8 +581,11 @@ class B601Controller:
         for j in self.joints:
             j.tau_ff_user = 0.0
         ok = not (unconfirmed or unsafe)
-        result: dict[str, Any] = dict(ok=ok, mode=self.mode.value, unconfirmed_ids=unconfirmed,
-                                      unsafe_ids=unsafe, mechanical_stop_verified=False)
+        result: dict[str, Any] = dict(
+            ok=ok, mode=self.mode.value, unconfirmed_ids=unconfirmed, unsafe_ids=unsafe,
+            reset_ids=[j.can_id for j in self.joints if j.can_id not in unconfirmed],
+            mechanical_stop_verified=False,
+        )
         if not reason and ok:
             self.logger.log_event("INFO", "motors_disable_all", {"clear_fault": clear_fault, **result})
             return {**result, "estop": self.estop_active}
