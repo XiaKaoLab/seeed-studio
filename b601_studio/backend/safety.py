@@ -207,6 +207,20 @@ class SafetyGuard:
                 f"安全锁拦截：ID {can_id} 当前处于 {motor_mode} 运行态，请先失能电机后再执行设零 (Type 6)"
             )
 
+    def feedback_timeout(self, now: float, can_id: int | None = None) -> str | None:
+        """Observe the previous receive deadline without refreshing it."""
+        if self._active_since is None:
+            return None
+        axis = can_id if can_id is not None else min(self._last_rx_ts, key=self._last_rx_ts.__getitem__)
+        last = self._last_rx_ts[axis]
+        if now > last + WATCHDOG_TIMEOUT_S:
+            self.last_trip_reason = (
+                f"CAN 通信超时：ID {axis} 静默 {(now-last)*1000:.1f} ms "
+                f"(> {WATCHDOG_TIMEOUT_S*1000:g} ms)"
+            )
+            return self.last_trip_reason
+        return None
+
     def evaluate_motor_health(
         self,
         can_id: int,
@@ -219,10 +233,7 @@ class SafetyGuard:
         """Evaluate thermal, fault, and CAN watchdog health. Returns trip reason or None."""
         ts = now if now is not None else time.monotonic()
 
-        if received_reply:
-            self._missed_frames[can_id] = 0
-            self._last_rx_ts[can_id] = ts
-        elif is_active:
+        if not received_reply and is_active:
             self._missed_frames[can_id] = self._missed_frames.get(can_id, 0) + 1
 
         if faults:
@@ -240,12 +251,13 @@ class SafetyGuard:
                 reason = f"CAN 看门狗触发：ID {can_id} 连续丢包 {self._missed_frames[can_id]} 帧"
                 self.last_trip_reason = reason
                 return reason
-            silence_s = ts - self._last_rx_ts.get(can_id, ts)
-            if silence_s > WATCHDOG_TIMEOUT_S:
-                reason = f"CAN 通信超时：ID {can_id} 静默 {silence_s * 1000.0:.1f} ms (> 50 ms)"
-                self.last_trip_reason = reason
+            reason = self.feedback_timeout(ts, can_id)
+            if reason:
                 return reason
 
+        if received_reply:
+            self._missed_frames[can_id] = 0
+            self._last_rx_ts[can_id] = ts
         return None
 
     def refresh_warnings(self, joint_temps: list[tuple[int, float]]) -> list[str]:

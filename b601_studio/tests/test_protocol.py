@@ -1,5 +1,5 @@
 # Wire format boundaries and virtual CAN transactions.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Unit tests verifying bit-exact RobStride CAN 2.0B protocol & Virtual CAN bus."""
 
@@ -155,8 +155,15 @@ def test_wire_saturation_and_all_status_bits() -> None:
             flags = FaultFlags.from_extra_data(bits << 8)
             rx = encode_status_frame(253, 3, "rs-06", 0, 0, 0, 32, MotorMode.RUN, flags)
             rx.arbitration_id = (2 << 24) | (mode << 22) | (bits << 16) | (3 << 8) | 253
+            if mode == 3:
+                with pytest.raises(ValueError, match="Reserved"):
+                    decode_status_frame(rx, "rs-06")
+                rx.arbitration_id = (24 << 24) | (mode << 22) | (bits << 16) | (3 << 8) | 253
+                with pytest.raises(ValueError, match="Reserved"):
+                    decode_active_report(rx, "rs-06")
+                continue
             status = decode_status_frame(rx, "rs-06")
-            assert status.mode == (mode if mode < 3 else MotorMode.RESET)
+            assert status.mode == mode
             assert status.faults.to_bits() == bits
             status.faults.stall = not status.faults.stall
             assert decode_status_frame(rx, "rs-06").faults.to_bits() == bits

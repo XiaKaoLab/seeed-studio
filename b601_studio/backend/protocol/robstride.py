@@ -1,5 +1,5 @@
 # RobStride CAN frame encoding and status decoding.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Pure-Python RobStride CAN 2.0B 29-bit Extended Frame Protocol.
 
@@ -355,16 +355,24 @@ def encode_status_frame(
     return CanFrame(ext_id, data, direction="RX")
 
 
-_STATUS_MODES = (MotorMode.RESET, MotorMode.CALI, MotorMode.RUN, MotorMode.RESET)
+_STATUS_MODES = (MotorMode.RESET, MotorMode.CALI, MotorMode.RUN)
+
+
+def _status_mode(extra_data: int) -> MotorMode:
+    index = (extra_data >> 14) & 3
+    if index == 3:
+        raise ValueError("Reserved motor mode 3 cannot confirm RESET")
+    return _STATUS_MODES[index]
 
 
 def decode_status_frame(frame: CanFrame, model: str) -> MotorStatus:
     comm_type, extra_data, host_id = unpack_ext_id(frame.arbitration_id)
-    if comm_type != CommunicationType.OPERATION_STATUS:
-        raise ValueError(f"Expected OPERATION_STATUS (2), got {comm_type}")
+    if (comm_type != CommunicationType.OPERATION_STATUS or frame.direction != "RX"
+            or not frame.is_extended_id or len(frame.data) != 8
+            or not 0 <= frame.arbitration_id < (1 << 29)):
+        raise ValueError("Expected extended eight-byte OPERATION_STATUS (2) reply")
     lim = MODEL_LIMITS[model]
-    mode_val = (extra_data >> 14) & 0x03
-    mode = _STATUS_MODES[mode_val]
+    mode = _status_mode(extra_data)
     faults = FaultFlags.from_extra_data(extra_data)
     device_id = extra_data & 0xFF
     pos_u16, vel_u16, trq_u16, temp_u16 = struct.unpack(">HHHH", frame.data)
@@ -381,7 +389,8 @@ def decode_active_report(frame: CanFrame, model: str) -> MotorStatus:
     """Decode received Type 24 telemetry using the model manual's reporting ranges."""
     kind, extra, host = unpack_ext_id(frame.arbitration_id)
     if (kind != CommunicationType.ACTIVE_REPORT or frame.direction != "RX"
-            or not frame.is_extended_id or len(frame.data) != 8):
+            or not frame.is_extended_id or len(frame.data) != 8
+            or not 0 <= frame.arbitration_id < (1 << 29)):
         raise ValueError("Expected extended Type 24 feedback")
     # Type 24 reporting scales are independent of MIT command saturation.
     velocity, torque = {"rs-06": (50.0, 36.0), "rs-00": (33.0, 14.0)}[model]
@@ -391,7 +400,7 @@ def decode_active_report(frame: CanFrame, model: str) -> MotorStatus:
         (2 * q / 65535 - 1) * 4 * math.pi,
         (2 * dq / 65535 - 1) * velocity,
         (2 * tau / 65535 - 1) * torque,
-        temp / 10, _STATUS_MODES[(extra >> 14) & 3], FaultFlags.from_extra_data(extra),
+        temp / 10, _status_mode(extra), FaultFlags.from_extra_data(extra),
     )
 
 

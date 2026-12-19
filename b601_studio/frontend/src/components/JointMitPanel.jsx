@@ -1,5 +1,5 @@
 // Joint controls and isolated calibration preview.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 import { useState } from "react";
 import CalibrationPoses from "./CalibrationPoses.jsx";
@@ -71,7 +71,7 @@ function JointCard({ joint, onMitChange, onToast }) {
     try {
       if (isRun) {
         await apiPost(`/api/joints/${joint.can_id}/disable`);
-        onToast(`ID ${joint.can_id} 已失能`);
+        onToast(`J${joint.can_id} 回报 RESET，机械停稳未验证`);
       } else {
         await apiPost(`/api/joints/${joint.can_id}/enable`);
         onToast(`ID ${joint.can_id} 已使能`);

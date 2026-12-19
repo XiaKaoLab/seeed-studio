@@ -1,5 +1,5 @@
 // Frontier simulation policy controls and offline lock.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 import { useEffect, useState } from "react";
 import { apiGet, apiPost } from "../api.js";
@@ -131,7 +131,7 @@ export default function CanLabDrawer({
     } else if (open && activeLab === "audit") {
       refreshAuditLogs();
     }
-  }, [open, activeLab]);
+  }, [open, activeLab, telemetry?.blackbox?.last_saved_file, telemetry?.blackbox?.last_failed_file]);
 
   async function handleScanBus() {
     try {
@@ -397,8 +397,12 @@ export default function CanLabDrawer({
                     type="button"
                     className="btn btn-subtle btn-sm"
                     onClick={async () => {
-                      await apiPost(`/api/joints/${motorId}/disable?clear_fault=true`);
-                      onToast(`ID ${motorId} 已清故障`);
+                      try {
+                        await apiPost(`/api/joints/${motorId}/disable?clear_fault=true`);
+                        onToast(`J${motorId} 回报 RESET，故障位已清除`);
+                      } catch (err) {
+                        onToast(err.message);
+                      }
                     }}
                   >
                     清故障
@@ -549,9 +553,12 @@ export default function CanLabDrawer({
                     type="button"
                     className="btn btn-icon-label btn-primary btn-sm"
                     onClick={async () => {
-                      const res = await apiPost("/api/logs/blackbox/dump");
-                      onToast(`已保存黑匣子: ${res.file}`);
-                      refreshAuditLogs();
+                      try {
+                        await apiPost("/api/logs/blackbox/dump");
+                        onToast("已请求保存，写入完成后自动更新快照列表");
+                      } catch (err) {
+                        onToast(err.message);
+                      }
                     }}
                   >
                     <IconSave size={13} />
@@ -567,6 +574,11 @@ export default function CanLabDrawer({
                   </button>
                 </div>
                 <div className="lab-output mono">
+                  {telemetry?.blackbox?.last_failed_file && (
+                    <div role="alert" className="status-pill warn">
+                      快照保存失败 · {telemetry.blackbox.last_failed_file}
+                    </div>
+                  )}
                   {`内存缓冲: ${telemetry?.blackbox?.buffered_frames ?? 0} / ${
                     telemetry?.blackbox?.capacity_frames ?? 1000
                   } 帧 (${telemetry?.blackbox?.buffer_seconds ?? 0} s)\n` +

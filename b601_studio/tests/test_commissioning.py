@@ -1,3 +1,4 @@
+# Verify commissioning gates and fail-closed jog rollback.
 # Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Unit tests for Stage 2 cold-start commissioning, calibration persistence, and exit gates."""
@@ -46,7 +47,7 @@ def test_stage2_full_commissioning_workflow_and_persistence(tmp_path):
             ctrl.set_zero(cid)
 
         # Gate 5: Rehearse E-STOP interlock
-        ctrl.emergency_stop(reason="Stage 2 联锁演练")
+        ctrl.emergency_stop()  # Explicit manual rehearsal, not an automatic trip.
 
         final = ctrl.get_commissioning_status()
         assert final["passed_count"] == 5
@@ -130,7 +131,13 @@ def test_jog_interlocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenari
             for _ in range(3):
                 ctrl._step_once(time.perf_counter(), .005)
         assert ctrl.estop_active and ctrl.mode.value=="IDLE"
-        assert all(j.motor_mode=="RESET" for j in ctrl.joints)
+        assert all(vm.mode.name == "RESET" for vm in ctrl.bus.motors.values())
+        if scenario == "enable_timeout":
+            # All acknowledgements were suppressed, including the rollback.
+            assert all(j.motor_mode == "UNKNOWN" for j in ctrl.joints)
+            assert not ctrl.calibration.interlocks_verified
+        else:
+            assert all(j.motor_mode == "RESET" for j in ctrl.joints)
     finally:
         ctrl.stop()
 

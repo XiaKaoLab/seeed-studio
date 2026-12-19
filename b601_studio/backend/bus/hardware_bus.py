@@ -1,3 +1,6 @@
+# Bounded hardware CAN transport with strict RX data-frame validation.
+# Created on 2026-12-19
+# @author: https://github.com/Linmoqian
 """Universal Hardware CAN Transport for B601-RS (Windows & Linux).
 
 Supports seamless switching from VirtualRobstrideBus to physical hardware via python-can:
@@ -10,11 +13,12 @@ Supports seamless switching from VirtualRobstrideBus to physical hardware via py
 
 from __future__ import annotations
 
+import math
 import platform
 import time
 from typing import Any
 
-from ..config import B601_RS_JOINTS, CAN_BITRATE
+from ..config import B601_RS_JOINTS, CAN_BITRATE, CAN_TX_TIMEOUT_S
 from ..protocol.robstride import CanFrame
 from .base import CanTransport
 
@@ -120,7 +124,7 @@ class HardwareCanBus(CanTransport):
         frame.direction = "TX"
         frame.timestamp = time.time()
         try:
-            self._bus.send(msg)
+            self._bus.send(msg, timeout=CAN_TX_TIMEOUT_S)
             self.record_frame(frame, periodic=periodic)
         except Exception:
             self.error_count += 1
@@ -132,13 +136,19 @@ class HardwareCanBus(CanTransport):
         msg = self._bus.recv(timeout=timeout)
         if msg is None:
             return None
-        if not msg.is_extended_id:
+        # Never turn TX echoes, CAN-FD, RTR, driver errors or frames of
+        # unknown age into an apparent fresh RobStride status.
+        if (not msg.is_extended_id or not msg.is_rx or msg.is_remote_frame
+                or msg.is_error_frame or msg.is_fd or msg.dlc != len(msg.data)
+                or not 0 <= msg.arbitration_id < (1 << 29) or msg.dlc > 8
+                or not msg.timestamp or not math.isfinite(msg.timestamp) or msg.timestamp < 0):
+            self.error_count += 1
             return None
         frame = CanFrame(
             arbitration_id=msg.arbitration_id,
             data=bytes(msg.data),
             is_extended_id=True,
-            timestamp=msg.timestamp or time.time(),
+            timestamp=msg.timestamp,
             direction="RX",
         )
         self.record_frame(frame, periodic=periodic)

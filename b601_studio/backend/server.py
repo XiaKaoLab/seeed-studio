@@ -1,5 +1,5 @@
-# B601-RS closed-loop simulation policy deployment.
-# Created on 2026-12-18
+# B601-RS control API with explicit stop-confirmation failures.
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """FastAPI + WebSocket server for B601-RS Bottom-Up Control Studio."""
 
@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -204,20 +204,27 @@ def enable_all() -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+def _stop_response(result: dict[str, Any]) -> JSONResponse:
+    if result["ok"]:
+        return JSONResponse(result)
+    return JSONResponse({**result, "detail": result["reason"] + "，机械停稳未验证"}, status_code=409)
+
+
 @app.post("/api/disable")
-def disable_all(clear_fault: bool = False) -> dict[str, Any]:
-    return controller.disable_all(clear_fault=clear_fault)
+def disable_all(clear_fault: bool = False) -> JSONResponse:
+    return _stop_response(controller.disable_all(clear_fault=clear_fault))
 
 
 @app.post("/api/estop")
-def emergency_stop() -> dict[str, Any]:
-    return controller.emergency_stop()
+def emergency_stop() -> JSONResponse:
+    return _stop_response(controller.emergency_stop())
 
 
 @app.post("/api/mode")
-def set_mode(req: ModeRequest) -> dict[str, Any]:
+def set_mode(req: ModeRequest) -> JSONResponse:
     try:
-        return controller.set_mode(req.mode)
+        result = controller.set_mode(req.mode)
+        return _stop_response(result) if req.mode == "IDLE" else JSONResponse(result)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -231,8 +238,8 @@ def enable_joint(can_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/joints/{can_id}/disable")
-def disable_joint(can_id: int, clear_fault: bool = False) -> dict[str, Any]:
-    return controller.disable_joint(can_id, clear_fault=clear_fault)
+def disable_joint(can_id: int, clear_fault: bool = False) -> JSONResponse:
+    return _stop_response(controller.disable_joint(can_id, clear_fault=clear_fault))
 
 
 @app.post("/api/joints/{can_id}/zero")

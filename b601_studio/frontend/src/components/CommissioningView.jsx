@@ -20,8 +20,9 @@ export default function CommissioningView({ telemetry, onToast }) {
   }, [onToast]);
 
   useEffect(() => {
+    setReport(null);
     refresh();
-  }, [refresh]);
+  }, [refresh, telemetry?.bus?.backend, telemetry?.estop]);
 
   async function handleScan() {
     setBusy(true);
@@ -103,6 +104,10 @@ export default function CommissioningView({ telemetry, onToast }) {
       {/* Stage 2 Gate Chips + Toolbar */}
       <div className="comm-bar">
         <div className="comm-gates">
+          <span className="status-pill mono warn"
+            title="CAN 的 RESET 状态无法证明机械停稳或独立切断驱动。实机须由外部记录仪验证停机和复位。">
+            {report?.evidence_scope === "simulation" ? "仿真演练" : "独立停机未验证"}
+          </span>
           {(report?.gates ?? []).map((g) => (
             <span
               key={g.id}
@@ -177,7 +182,7 @@ export default function CommissioningView({ telemetry, onToast }) {
           </thead>
           <tbody>
             {(report?.joints ?? []).map((jc) => {
-              const mode = jointModes.get(jc.can_id) ?? "RESET";
+              const mode = jointModes.get(jc.can_id) ?? "UNKNOWN";
               const step = jc.can_id === 7 ? 0.5 : stepDeg;
               const tmoOk = jc.can_timeout_ms > 0 && jc.can_timeout_ms <= 500;
               return (

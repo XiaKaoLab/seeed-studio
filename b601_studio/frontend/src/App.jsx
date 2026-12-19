@@ -1,5 +1,5 @@
-// Frontier simulation policy controls and offline lock.
-// Created on 2026-12-18
+// Control panels, explicit stop feedback and offline lock.
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiGet, apiPost, connectTelemetry } from "./api.js";
@@ -139,12 +139,8 @@ export default function App() {
 
   const handleEstop = useCallback(async () => {
     try {
-      const res = await apiPost("/api/estop");
-      showToast(
-        res?.blackbox_file
-          ? `急停已触发并保存 5s 黑匣子 (${res.blackbox_file})`
-          : "急停已触发：所有 CAN 电机立即失能"
-      );
+      await apiPost("/api/estop");
+      showToast("急停已锁存，七轴回报 RESET，机械停稳未验证");
     } catch (err) {
       showToast(err.message);
     }
@@ -153,12 +149,16 @@ export default function App() {
   const handleTogglePower = useCallback(async () => {
     const cur = latestTelemetryRef.current;
     try {
-      if (!cur || cur.mode === "IDLE" || cur.estop) {
+      if (!cur) {
+        showToast("未收到遥测，禁止使能");
+        return;
+      }
+      if (cur.mode === "IDLE" || cur.estop) {
         await apiPost("/api/enable");
         showToast("全部 7 路 RobStride 电机已使能");
       } else {
         await apiPost("/api/disable");
-        showToast("全部电机已失能进入自由状态");
+        showToast("七轴回报 RESET，机械停稳未验证");
       }
     } catch (err) {
       showToast(err.message);
