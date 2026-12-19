@@ -175,3 +175,25 @@ def test_j6_disconnect_latches_stop(tmp_path: Path) -> None:
         assert "unconfirmed" in ctrl.safety.last_trip_reason
     finally:
         ctrl.stop()
+
+@pytest.mark.parametrize("delta_deg", [1, -1, 5, -5, 10, -10])
+def test_j6_virtual_presets(tmp_path: Path, delta_deg: int) -> None:
+    import time
+    ctrl = B601Controller(logs_dir=tmp_path, calibration_path=tmp_path / "cal.json")
+    try:
+        ctrl.disable_all()
+        motor = ctrl.bus.motors[6]
+        motor.position = 0.016452
+        ctrl.disable_all()
+        initial_rad = motor.position
+        ctrl.safe_single_axis_jog(6, delta_deg)
+        for _ in range(100):
+            ctrl._step_once(time.perf_counter(), .005)
+            assert all(j.motor_mode == "RESET" for j in ctrl.joints if j.can_id != 6)
+        assert (motor.position - initial_rad) * delta_deg > 0
+        ctrl._jog_until_s = 0
+        ctrl._step_once(time.perf_counter(), .005)
+        assert not ctrl.estop_active and ctrl.mode.value == "IDLE"
+        assert all(j.motor_mode == "RESET" for j in ctrl.joints)
+    finally:
+        ctrl.stop()

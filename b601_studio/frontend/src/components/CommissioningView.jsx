@@ -1,5 +1,5 @@
 // Stage 2 single-axis virtual rehearsal and calibration status.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 import { useCallback, useEffect, useState } from "react";
 import { apiGet, apiPost } from "../api.js";
@@ -8,6 +8,7 @@ import { IconRadio, IconRefresh, IconShield, IconTarget } from "./Icons.jsx";
 export default function CommissioningView({ telemetry, onToast }) {
   const [report, setReport] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [stepDeg, setStepDeg] = useState(1);
 
   const refresh = useCallback(async () => {
     try {
@@ -159,7 +160,17 @@ export default function CommissioningView({ telemetry, onToast }) {
               <th>轴 / 型号</th>
               <th>UUID</th>
               <th>超时</th>
-              <th>仿真点动 · 500 ms</th>
+              <th>
+                <label>仿真点动 · 500 ms{" "}
+                  <select className="mono" aria-label="旋转关节点动幅度" value={stepDeg}
+                    disabled={busy || !report?.jog_preview}
+                    onChange={(e) => setStepDeg(Number(e.target.value))}>
+                    <option value={1}>小幅 1°</option>
+                    <option value={5}>中幅 5°</option>
+                    <option value={10}>大幅 10°</option>
+                  </select>
+                </label>
+              </th>
               <th>转向核对</th>
               <th>机械设零</th>
             </tr>
@@ -167,6 +178,7 @@ export default function CommissioningView({ telemetry, onToast }) {
           <tbody>
             {(report?.joints ?? []).map((jc) => {
               const mode = jointModes.get(jc.can_id) ?? "RESET";
+              const step = jc.can_id === 7 ? 0.5 : stepDeg;
               const tmoOk = jc.can_timeout_ms > 0 && jc.can_timeout_ms <= 500;
               return (
                 <tr key={jc.can_id}>
@@ -184,17 +196,17 @@ export default function CommissioningView({ telemetry, onToast }) {
                         type="button"
                         className="btn btn-subtle btn-xs"
                         disabled={busy || !report?.jog_preview}
-                        onClick={() => handleJog(jc.can_id, -0.5)}
+                        onClick={() => handleJog(jc.can_id, -step)}
                       >
-                        -0.5{jc.can_id === 7 ? "%" : "°"}
+                        -{step}{jc.can_id === 7 ? "%" : "°"}
                       </button>
                       <button
                         type="button"
                         className="btn btn-subtle btn-xs"
                         disabled={busy || !report?.jog_preview}
-                        onClick={() => handleJog(jc.can_id, 0.5)}
+                        onClick={() => handleJog(jc.can_id, step)}
                       >
-                        +0.5{jc.can_id === 7 ? "%" : "°"}
+                        +{step}{jc.can_id === 7 ? "%" : "°"}
                       </button>
                     </div>
                   </td>
