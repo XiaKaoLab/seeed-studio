@@ -15,7 +15,7 @@ struct Estimate {
 }
 
 #[pyclass]
-pub(super) struct Arm18 {
+pub(crate) struct Arm18 {
     model: MultibodyV1,
     travel: f64,
     variance: f64,
@@ -171,7 +171,7 @@ impl Arm18 {
         self.state.p
     }
     // BIN2 gives one completion stamp for all six arm joints. Gripper excluded.
-    fn update_batch(&mut self, stamp: u64, q: Q) -> PyResult<(State, State)> {
+    pub(crate) fn update_batch(&mut self, stamp: u64, q: Q) -> PyResult<(State, State)> {
         if stamp <= self.state.us
             || self
                 .state

@@ -67,10 +67,29 @@ def run(link: FeedbackLink | RustLink, count: int, observer: Any) -> dict[str, A
             raise ValueError("Stale observer result")
         rows.append(dict(**vars(sample), received_ns=received_ns, compute_us=compute_us,
                          result_us=result_us, state=state, sd=sd))
+    return _summarize(rows)
+
+
+def run_window(link: RustLink, count: int, observer: Any) -> dict[str, Any]:
+    """Keep serial reads, validation and estimation in Rust until the window closes."""
+    if not 2 <= count <= 200 or link.modes != [0]*7 or link.timeout_raw != [REPAIR_RAW]*7:
+        raise ValueError("Invalid sample count or configuration")
+    if not hasattr(link.device, "observe_window"):
+        raise RuntimeError("Rebuild the Rust BIN2 library for native window capture")
+    records = link.device.observe_window(observer, count)
+    if len(records) != count:
+        raise ValueError("Incomplete native window")
+    rows = [dict(completed_us=t, duration_us=dt, rtt_us=rtt, q_rad=q, received_ns=received,
+                 compute_us=compute, result_us=result, state=state, sd=sd)
+            for t, dt, rtt, q, received, compute, result, state, sd in records]
+    return dict(_summarize(rows), host_clock="ns since native window start")
+
+
+def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     fields = {k: [r[k] for r in rows] for k in ("duration_us", "rtt_us", "compute_us", "result_us")}
     fields["gap_us"] = np.diff([r["completed_us"] for r in rows]).tolist()
     fields["host_gap_us"] = np.diff([r["received_ns"] for r in rows])/1000
-    return dict(samples=count, motion_tx=0, clock="batch completion, raw encoder coordinates",
+    return dict(samples=len(rows), motion_tx=0, clock="batch completion, raw encoder coordinates",
                 host_hz=1e6/np.mean(fields["host_gap_us"]), board_hz=1e6/np.mean(fields["gap_us"]),
                 maxima={k: float(max(v)) for k, v in fields.items()},
                 p50_p99={k: np.percentile(v, [50, 99]).tolist() for k, v in fields.items()}, rows=rows)
@@ -80,12 +99,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Host Rust observer on locked BIN2 position queries")
     parser.add_argument("--port", required=True)
     parser.add_argument("--count", type=int, default=40)
-    parser.add_argument("--transport", choices=("rust", "prefetch", "python"), default="rust")
+    parser.add_argument("--transport", choices=("rust", "window", "prefetch", "python"), default="rust")
     args = parser.parse_args()
     engine = native_filter()
     if args.transport == "python":
         with serial.Serial(args.port, 115200, timeout=.03, write_timeout=.05) as device:
             result = run(FeedbackLink(device), args.count, engine)
+    elif args.transport == "window":
+        result = run_window(RustLink(args.port, args.count, False), args.count, engine)
     else:
         result = run(RustLink(args.port, args.count, args.transport == "prefetch"), args.count, engine)
     result["transport"] = args.transport

@@ -120,3 +120,28 @@ def test_prefetch_result_includes_request_wait(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(ValueError, match="Stale observer"):
         host.run(link, 2, observer)
     assert link.sample.call_count == 1
+
+
+def test_native_window_one_call_and_no_partial_results() -> None:
+    from unittest.mock import Mock
+    from b601_studio.backend.host_feedback import run_window
+
+    link = Mock(modes=[0]*7, timeout_raw=[6000]*7)
+    observer = Mock()
+    data = [(t, 2300, 3000., [0.]*7, ns, 8., 3009., [0.]*18, [0.]*18)
+            for t, ns in ((10000, 3_000_000), (13100, 6_100_000))]
+    link.device.observe_window.return_value = data
+    summary = run_window(link, 2, observer)
+    link.device.observe_window.assert_called_once_with(observer, 2)
+    link.sample.assert_not_called()
+    assert summary["motion_tx"] == 0 and summary["samples"] == 2
+    assert summary["host_hz"] == pytest.approx(1e6/3100)
+    assert summary["p50_p99"]["gap_us"] == [3100., 3100.]
+    assert summary["maxima"]["result_us"] == 3009.
+    link.device.observe_window.return_value = data[:1]
+    with pytest.raises(ValueError, match="Incomplete"):
+        run_window(link, 2, observer)
+    link.modes[5] = 1
+    with pytest.raises(ValueError, match="configuration"):
+        run_window(link, 2, observer)
+    assert link.device.observe_window.call_count == 2

@@ -1,11 +1,12 @@
 // Six-axis URDF inertia, velocity bias and forward dynamics for virtual CAN.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 use super::{feedback::FeedbackV1, mat3_vec, vec_add, vec_sub};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[path = "coupled.rs"]
 mod coupled;
+pub(crate) use coupled::Arm18;
 
 type V = [f64; 3];
 type Q = [f64; 6];

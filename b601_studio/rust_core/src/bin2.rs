@@ -1,10 +1,21 @@
-// Read-only PCFB BIN2 transport with one optional queued position request.
+// Read-only PCFB BIN2 transport and bounded seven-axis native observation.
 // Created on 2026-12-19
 // @author: https://github.com/Linmoqian
+use crate::multibody::Arm18;
 use pyo3::prelude::*;
 use serialport::SerialPort;
-use std::io::{Error, Read, Result, Write};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::time::{Duration, Instant};
+
+const MAX_GAP: Duration = Duration::from_millis(15);
+type Observation = (u64, u32, f64, [f32; 7], u64, f64, f64, [f64; 18], [f64; 18]);
+
+fn check_age(elapsed: Duration, gap: Option<Duration>) -> Result<()> {
+    if elapsed >= MAX_GAP || gap.is_some_and(|d| d.is_zero() || d >= MAX_GAP) {
+        return Err(Error::other("Stale native observation"));
+    }
+    Ok(())
+}
 
 fn crc(data: &[u8]) -> u16 {
     let mut c = 0xffffu16;
@@ -50,6 +61,46 @@ fn decode(b: &[u8; 54], kind: u8, seq: u32, last: u64) -> Result<Reply> {
     }
     Ok((end, dt, words))
 }
+
+// One deadline covers fragmented USB packets, intervening console output and
+// timeouts. A short read never restarts the clock or resends a request.
+fn read_reply(
+    port: &mut (impl Read + ?Sized),
+    k: u8,
+    seq: u32,
+    last: u64,
+    start: Instant,
+) -> Result<Reply> {
+    let deadline = if k == 1 {
+        MAX_GAP
+    } else {
+        Duration::from_millis(50)
+    };
+    let mut b = [0; 54];
+    let mut used = 0;
+    while start.elapsed() < deadline {
+        match port.read(&mut b[used..]) {
+            Ok(0) => return Err(Error::new(ErrorKind::UnexpectedEof, "USB disconnected")),
+            Ok(n) => used += n,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(e),
+        }
+        if used < b.len() {
+            continue;
+        }
+        if &b[..4] == b"BRS2" {
+            let reply = decode(&b, k, seq, last)?;
+            if start.elapsed() < deadline {
+                return Ok(reply);
+            }
+            break;
+        }
+        let skip = b.windows(4).position(|w| w == b"BRS2").unwrap_or(51);
+        b.copy_within(skip.., 0);
+        used = 54 - skip;
+    }
+    Err(Error::new(ErrorKind::TimedOut, "Late BIN2 reply"))
+}
 fn line(port: &mut dyn SerialPort, marker: &str) -> Result<()> {
     let start = Instant::now();
     let mut b = Vec::with_capacity(512);
@@ -90,6 +141,39 @@ pub(super) struct Bin2 {
     started: bool,
 }
 impl Bin2 {
+    fn observe_inner(&mut self, observer: &mut Arm18) -> PyResult<Vec<Observation>> {
+        let mut rows = Vec::with_capacity(self.remaining);
+        let origin = Instant::now();
+        let mut previous = None;
+        while self.remaining > 0 {
+            let requested = Instant::now();
+            let (end, dt, rtt, q) = self.sample()?;
+            let received = Instant::now();
+            check_age(
+                received - requested,
+                previous.map(|t| received.duration_since(t)),
+            )?;
+            let start = Instant::now();
+            let (state, sd) = observer.update_batch(end, std::array::from_fn(|i| q[i] as f64))?;
+            let finished = Instant::now();
+            let elapsed = finished - requested;
+            check_age(elapsed, None)?;
+            rows.push((
+                end,
+                dt,
+                rtt,
+                q,
+                (received - origin).as_nanos() as u64,
+                (finished - start).as_secs_f64() * 1e6,
+                elapsed.as_secs_f64() * 1e6,
+                state,
+                sd,
+            ));
+            previous = Some(received);
+        }
+        Ok(rows)
+    }
+
     fn send(&mut self, k: u8) -> Result<(u32, Instant)> {
         self.seq = self.seq.wrapping_add(1).max(1);
         let now = Instant::now();
@@ -99,23 +183,9 @@ impl Bin2 {
         Ok((self.seq, now))
     }
     fn receive(&mut self, k: u8, (seq, start): (u32, Instant)) -> Result<Reply> {
-        let mut b = [0; 54];
-        let mut used = 0;
-        while start.elapsed() < Duration::from_millis(50) {
-            self.port.read_exact(&mut b[used..])?;
-            if &b[..4] == b"BRS2" {
-                let r = decode(&b, k, seq, self.last)?;
-                if start.elapsed() >= Duration::from_millis(50) {
-                    break;
-                }
-                self.last = r.0;
-                return Ok(r);
-            }
-            let skip = b.windows(4).position(|w| w == b"BRS2").unwrap_or(51);
-            b.copy_within(skip.., 0);
-            used = 54 - skip;
-        }
-        Err(Error::other("Late BIN2 reply"))
+        let r = read_reply(&mut *self.port, k, seq, self.last, start)?;
+        self.last = r.0;
+        Ok(r)
     }
 }
 #[pymethods]
@@ -155,6 +225,9 @@ impl Bin2 {
                 return Err(Error::other("Unexpected mode or timeout"));
             }
         }
+        // A single stalled driver call should not consume the 50 ms handshake
+        // budget during position capture. OS scheduling can still delay return.
+        s.port.set_timeout(MAX_GAP / 3).map_err(Error::other)?;
         Ok(s)
     }
     fn sample(&mut self) -> Result<(u64, u32, f64, [f32; 7])> {
@@ -182,11 +255,71 @@ impl Bin2 {
         self.remaining = n - 1;
         Ok((end, dt, rtt, w.map(f32::from_bits)))
     }
+
+    // Exactly one outstanding query. Convert to Python only once, after the
+    // final sample. A partial window must never be resumed after an error.
+    fn observe_window(
+        &mut self,
+        py: Python<'_>,
+        observer: &mut Arm18,
+        count: usize,
+    ) -> PyResult<Vec<Observation>> {
+        if self.started || self.prefetch || count != self.remaining || !(2..=200).contains(&count) {
+            return Err(Error::other("Requires a fresh non-prefetched BIN2 session").into());
+        }
+        let result = py.detach(|| self.observe_inner(observer));
+        self.remaining = 0;
+        result
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_window_deadlines() {
+        let within = MAX_GAP - Duration::from_nanos(1);
+        assert!(check_age(within, None).is_ok());
+        assert!(check_age(within, Some(within)).is_ok());
+        assert!(check_age(MAX_GAP, None).is_err());
+        assert!(check_age(within, Some(MAX_GAP)).is_err());
+        assert!(check_age(within, Some(Duration::ZERO)).is_err());
+    }
+    #[test]
+    fn fragmented_reply_has_one_deadline() {
+        struct Fragments<'a>(&'a [u8], usize);
+        impl Read for Fragments<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.1 += 1;
+                if self.1 == 3 {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                let n = buf.len().min(3);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let mut b = [0; 54];
+        b[..8].copy_from_slice(b"BRS2\x01\x07\x07\x00");
+        b[8] = 42;
+        b[12] = 200;
+        b[20] = 100;
+        let sum = crc(&b[..52]);
+        b[52..].copy_from_slice(&sum.to_le_bytes());
+        for n in [0, 1, 51, 52, 53, 54, 108, 320] {
+            let mut wire = vec![b' '; n];
+            wire.extend_from_slice(&b);
+            let mut port = Fragments(&wire, 0);
+            let (end, dt, _) = read_reply(&mut port, 1, 42, 0, Instant::now()).unwrap();
+            assert_eq!((end, dt), (200, 100));
+        }
+        let mut port = Fragments(&b, 0);
+        let error = read_reply(&mut port, 1, 42, 0, Instant::now() - MAX_GAP).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(port.1, 0);
+        let mut truncated = &b[..53];
+        let error = read_reply(&mut truncated, 1, 42, 0, Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    }
     #[test]
     fn bin2_validation() {
         assert_eq!(crc(b"123456789"), 0x29b1);
