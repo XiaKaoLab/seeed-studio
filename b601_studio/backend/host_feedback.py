@@ -16,6 +16,7 @@ import serial
 from .bus.t2can_feedback import Feedback, FeedbackLink
 from .config import LOGS_DIR
 from .coupled_filter import native_filter, observer_library
+from .mirror_clock import MAX_GAP_US
 from .rust_bridge import _tracking_extension
 from .t2can_verify import REPAIR_RAW
 
@@ -38,12 +39,19 @@ def run(link: FeedbackLink | RustLink, count: int, observer: Any) -> dict[str, A
     rows = []
     batch = getattr(observer, "update_batch", None)
     for _ in range(count):
+        requested_ns = time.perf_counter_ns()
         sample = link.sample()
         received_ns = time.perf_counter_ns()
         t = sample.completed_us
         if len(sample.q_rad) != 7 or not all(map(isfinite, sample.q_rad)):
             raise ValueError("Invalid joint positions")
-        if sample.rtt_us >= 15000 or (rows and not 0 < t-rows[-1]["completed_us"] < 15000):
+        # Keep host and board deltas separate. A delayed host can receive an
+        # already queued reply whose board timestamp still looks on time.
+        if (not 0 < sample.duration_us < MAX_GAP_US or sample.duration_us > t
+                or not 0 < sample.rtt_us < MAX_GAP_US
+                or not 0 <= received_ns - requested_ns < MAX_GAP_US * 1000
+                or (rows and (not 0 < t-rows[-1]["completed_us"] < MAX_GAP_US
+                              or not 0 < received_ns-rows[-1]["received_ns"] < MAX_GAP_US * 1000))):
             raise ValueError("Stale feedback")
         start = time.perf_counter_ns()
         if batch is not None:
@@ -51,13 +59,20 @@ def run(link: FeedbackLink | RustLink, count: int, observer: Any) -> dict[str, A
         else:
             events = [(t, i+1, q) for i, q in enumerate(sample.q_rad[:6])]
             state, sd = observer.update(t, events)
-        compute_us = (time.perf_counter_ns()-start)/1000
-        rows.append(dict(**vars(sample), received_ns=received_ns, compute_us=compute_us, state=state, sd=sd))
-    fields = {k: [r[k] for r in rows] for k in ("duration_us", "rtt_us", "compute_us")}
+        finished_ns = time.perf_counter_ns()
+        compute_us = (finished_ns-start)/1000
+        # Prefetch may have issued the request before this Python call.
+        result_us = max((received_ns-requested_ns)/1000, sample.rtt_us) + (finished_ns-received_ns)/1000
+        if result_us >= MAX_GAP_US:
+            raise ValueError("Stale observer result")
+        rows.append(dict(**vars(sample), received_ns=received_ns, compute_us=compute_us,
+                         result_us=result_us, state=state, sd=sd))
+    fields = {k: [r[k] for r in rows] for k in ("duration_us", "rtt_us", "compute_us", "result_us")}
     fields["gap_us"] = np.diff([r["completed_us"] for r in rows]).tolist()
     fields["host_gap_us"] = np.diff([r["received_ns"] for r in rows])/1000
     return dict(samples=count, motion_tx=0, clock="batch completion, raw encoder coordinates",
                 host_hz=1e6/np.mean(fields["host_gap_us"]), board_hz=1e6/np.mean(fields["gap_us"]),
+                maxima={k: float(max(v)) for k, v in fields.items()},
                 p50_p99={k: np.percentile(v, [50, 99]).tolist() for k, v in fields.items()}, rows=rows)
 
 

@@ -87,3 +87,36 @@ def test_native_link_preserves_preflight(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(ValueError, match="configuration"):
         run(host.RustLink("COM10", 2, True), 2, ArmFilter(False))
     assert device.sample.call_count == 2
+
+
+@pytest.mark.parametrize("pause_at", [1, 3, 4])
+def test_host_stall_rejects_timely_board_data(monkeypatch: pytest.MonkeyPatch, pause_at: int) -> None:
+    from unittest.mock import Mock
+    from b601_studio.backend import host_feedback as host
+
+    # Host stalls in the read, during estimation, or between two reads.
+    ticks = [0, 3_000, 3_010, 3_022, 3_030, 6_000, 6_010, 6_022]
+    clock = iter((us + (15_000 if i >= pause_at else 0))*1000 for i, us in enumerate(ticks))
+    monkeypatch.setattr(host, "time", Mock(perf_counter_ns=lambda: next(clock)))
+    link = Mock(modes=[0]*7, timeout_raw=[6000]*7)
+    link.sample.side_effect = [host.Feedback(t, 2600, 3000, (0.,)*7) for t in (4000, 7000)]
+    observer = Mock()
+    observer.update_batch.return_value = ([0.]*18, [0.]*18)
+    with pytest.raises(ValueError, match="Stale"):
+        host.run(link, 2, observer)
+    assert observer.update_batch.call_count == (0 if pause_at == 1 else 1)
+
+
+def test_prefetch_result_includes_request_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    from b601_studio.backend import host_feedback as host
+
+    clock = iter([0, 1_000_000, 1_010_000, 1_100_000])
+    monkeypatch.setattr(host, "time", Mock(perf_counter_ns=lambda: next(clock)))
+    link = Mock(modes=[0]*7, timeout_raw=[6000]*7)
+    link.sample.return_value = host.Feedback(5000, 2600, 14900, (0.,)*7)
+    observer = Mock()
+    observer.update_batch.return_value = ([], [])
+    with pytest.raises(ValueError, match="Stale observer"):
+        host.run(link, 2, observer)
+    assert link.sample.call_count == 1
