@@ -1,8 +1,9 @@
 # Offline six-axis asynchronous Kalman observer with inertia-shaped jerk noise.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -93,15 +94,19 @@ class ArmFilter:
         return x.copy(), np.sqrt(p.diagonal())
 
 
-def native_filter() -> Any:
-    """Require the compiled observer for explicit native benchmarks."""
+def observer_library() -> Path:
     path = _default_lib_path()
     # Windows may still have the previous DLL mapped in the live server.
     alternate = path.with_name("b601_arm18.dll")
     if path.suffix == ".dll" and alternate.exists() and (
             not path.exists() or alternate.stat().st_mtime_ns > path.stat().st_mtime_ns):
         path = alternate
-    feedback = NativeFeedback.create(B601Kinematics(load_b601_urdf()), path)
+    return path
+
+
+def native_filter() -> Any:
+    """Require the compiled observer for explicit native benchmarks."""
+    feedback = NativeFeedback.create(B601Kinematics(load_b601_urdf()), observer_library())
     kernel = feedback.multibody(B601RNEA()) if feedback else None
     if kernel is None or not hasattr(kernel, "arm_filter"):
         raise RuntimeError("Build rust_core with cargo build --release --features python")

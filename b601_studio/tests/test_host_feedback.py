@@ -1,5 +1,5 @@
 # Verify host feedback timing, isolation and allowed USB opcodes.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
@@ -55,6 +55,8 @@ def test_query_only() -> None:
     result = run(link, 4, ArmFilter(False))
     assert port.commands == [0, 1, 3, 4, 2, 2, 2, 2]
     assert result["p50_p99"]["gap_us"] == [4300, 4300]
+    assert result["board_hz"] == pytest.approx(1e6 / 4300)
+    assert result["host_hz"] > 0
     assert len(result["rows"][0]["state"]) == 18
     link.timeout_raw[0] = 0
     with pytest.raises(ValueError, match="configuration"):
@@ -67,3 +69,21 @@ def test_stale_window() -> None:
     port.step = 15000
     with pytest.raises(ValueError, match="Stale"):
         run(FeedbackLink(cast(serial.Serial, port)), 4, ArmFilter(False))
+
+
+def test_native_link_preserves_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    from b601_studio.backend import host_feedback as host
+
+    module = Mock()
+    device = module.Bin2.return_value
+    device.modes = [0] * 7
+    device.timeout_raw = [6000] * 7
+    device.sample.side_effect = [(stamp, 2200, 3000., [0.] * 7) for stamp in (5000, 8000)]
+    monkeypatch.setattr(host, "_tracking_extension", lambda path: module)
+    link = host.RustLink("COM10", 2, False)
+    assert run(link, 2, ArmFilter(False))["p50_p99"]["gap_us"] == [3000, 3000]
+    device.timeout_raw[2] = 0
+    with pytest.raises(ValueError, match="configuration"):
+        run(host.RustLink("COM10", 2, True), 2, ArmFilter(False))
+    assert device.sample.call_count == 2
