@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 from ..config import B601_RS_JOINTS, CAN_BITRATE, CAN_TX_TIMEOUT_S
-from ..protocol.robstride import CanFrame
+from ..protocol.robstride import CanFrame, CommunicationType
 from .base import CanTransport
 
 
@@ -140,15 +140,22 @@ class HardwareCanBus(CanTransport):
         # unknown age into an apparent fresh RobStride status.
         if (not msg.is_extended_id or not msg.is_rx or msg.is_remote_frame
                 or msg.is_error_frame or msg.is_fd or msg.dlc != len(msg.data)
-                or not 0 <= msg.arbitration_id < (1 << 29) or msg.dlc > 8
-                or not msg.timestamp or not math.isfinite(msg.timestamp) or msg.timestamp < 0):
+                or not 0 <= msg.arbitration_id < (1 << 29) or msg.dlc > 8):
             self.error_count += 1
             return None
+        timestamp = msg.timestamp
+        if not timestamp or not math.isfinite(timestamp) or timestamp < 0:
+            self.error_count += 1
+            if msg.arbitration_id >> 24 != CommunicationType.FAULT_REPORT:
+                return None
+            # Local reception time for an undated fault. A fault can only trip
+            # the interlock, never establish fresh position or RESET evidence.
+            timestamp = time.time()
         frame = CanFrame(
             arbitration_id=msg.arbitration_id,
             data=bytes(msg.data),
             is_extended_id=True,
-            timestamp=msg.timestamp,
+            timestamp=timestamp,
             direction="RX",
         )
         self.record_frame(frame, periodic=periodic)

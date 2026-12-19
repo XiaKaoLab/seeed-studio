@@ -23,7 +23,7 @@ from .rust_bridge import RustKernelBridge
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
-controller = B601Controller()
+controller = B601Controller(defer_virtual_enable=True)
 rust_kernel = RustKernelBridge()
 
 

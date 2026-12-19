@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import time
 from typing import Any
@@ -14,7 +15,11 @@ import pytest
 
 from b601_studio.backend.controller import B601Controller, ControlMode
 from b601_studio.backend.bus.hardware_bus import HardwareCanBus
-from b601_studio.backend.protocol.robstride import CanFrame, CommunicationType
+from b601_studio.backend.bus.dual_bus import DualCanBus
+from b601_studio.backend.config import CAN_TX_TIMEOUT_S
+from b601_studio.backend.protocol.robstride import (
+    CanFrame, CommunicationType, MotorMode, encode_status_frame,
+)
 
 
 @pytest.fixture
@@ -202,6 +207,56 @@ def test_adapter_rejects_ambiguous_rx(field: str, bad: Any) -> None:
     assert bus.recv() is None and bus.error_count == 1
 
 
+@pytest.mark.parametrize("case", ["ok", "wrong_channel", "undated_fault"])
+def test_adapter_pair_preserves_channel_and_fault_evidence(arm: B601Controller,
+        monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    # Route through both HardwareCanBus instances with a python-can API double.
+    rx: dict[str, list[SimpleNamespace]] = {"A": [], "B": []}
+    tx: list[tuple[str, int, int, float]] = []
+    waited_with_pending_data: list[str] = []
+
+    def adapter(channel: str, **_kwargs: Any) -> SimpleNamespace:
+        def send(msg: SimpleNamespace, timeout: float) -> None:
+            axis = msg.arbitration_id & 255
+            tx.append((channel, axis, msg.arbitration_id >> 24, timeout))
+            status = encode_status_frame(arm.host_id, axis, arm.joints[axis-1].model, 0, 0, 0, 25,
+                                         MotorMode.RESET)
+            packet = SimpleNamespace(arbitration_id=status.arbitration_id, data=status.data,
+                                     is_extended_id=True, is_rx=True, is_remote_frame=False,
+                                     is_error_frame=False, is_fd=False, dlc=8, timestamp=time.time())
+            dest = "A" if axis == 6 and case == "wrong_channel" else channel
+            if axis == 6 and case == "undated_fault":
+                fault = SimpleNamespace(**vars(packet))
+                fault.arbitration_id = (21 << 24) | (axis << 8) | arm.host_id
+                fault.timestamp = 0.
+                rx[dest].append(fault)
+            rx[dest].append(packet)
+
+        def recv(timeout: float) -> SimpleNamespace | None:
+            if rx[channel]:
+                return rx[channel].pop(0)
+            if timeout > 0 and any(rx.values()):
+                waited_with_pending_data.append(channel)
+            return None
+        return SimpleNamespace(send=send, recv=recv, shutdown=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "can", SimpleNamespace(
+        interface=SimpleNamespace(Bus=adapter), Message=SimpleNamespace))
+    dual = DualCanBus(HardwareCanBus(channel="A"), HardwareCanBus(channel="B"))
+    dual.connect()
+    monkeypatch.setattr(arm, "bus", dual)
+    try:
+        result = arm.emergency_stop()
+        assert tx == [("A" if i < 4 else "B", i, 4, CAN_TX_TIMEOUT_S) for i in range(1, 8)]
+        assert result["unconfirmed_ids"] == ([6] if case == "wrong_channel" else [])
+        assert result["unsafe_ids"] == ([6] if case == "undated_fault" else [])
+        assert result["ok"] is (case == "ok")
+        assert dual.stats()["error_count"] == int(case != "ok")
+        assert not waited_with_pending_data
+    finally:
+        dual.disconnect()
+
+
 @pytest.mark.parametrize("case", ["lost", "write", "reordered", "fault", "future", "foreign"])
 def test_physical_dispatch_sends_all_before_receiving(arm: B601Controller,
         monkeypatch: pytest.MonkeyPatch, case: str) -> None:
@@ -294,3 +349,27 @@ def test_stop_api_reports_partial_failure(arm: B601Controller, monkeypatch: pyte
         assert not body["ok"] and body["estop"]
         assert body["unconfirmed_ids"] == list(range(1, 8))
         assert "机械停稳未验证" in body["detail"]
+
+
+@pytest.mark.parametrize("before_start", ["initial", "disable", "trip", "physical"])
+def test_explicit_stop_cancels_one_off_sim_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        before_start: str) -> None:
+    arm = B601Controller(logs_dir=tmp_path, calibration_path=tmp_path/"cal.json", defer_virtual_enable=True)
+    try:
+        assert arm.mode == ControlMode.IDLE and arm.bus.tx_count == 0
+        if before_start == "disable":
+            arm.disable_all()
+        elif before_start == "trip":
+            arm.emergency_stop()
+        elif before_start == "physical":
+            monkeypatch.setattr(type(arm.bus), "is_virtual", property(lambda _: False))
+        tx_before = arm.bus.tx_count
+        arm.start()
+        if before_start == "initial":
+            assert arm.mode == ControlMode.MIT_JOINT and not arm.estop_active
+            assert arm.bus.tx_count >= tx_before+7
+        else:
+            assert arm.mode == ControlMode.IDLE and arm.bus.tx_count == tx_before
+            assert arm.estop_active is (before_start == "trip")
+    finally:
+        arm.stop()

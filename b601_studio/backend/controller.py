@@ -196,7 +196,8 @@ class _FeedbackKinematics:
 class B601Controller:
     """High-level & low-level 200 Hz controller with SafetyGuard & latency profiling."""
 
-    def __init__(self, logs_dir: Path | None = None, calibration_path: Path | None = None) -> None:
+    def __init__(self, logs_dir: Path | None = None, calibration_path: Path | None = None,
+                 *, defer_virtual_enable: bool = False) -> None:
         self.urdf = load_b601_urdf()
         self.kin = B601Kinematics(self.urdf)
         self.safety = SafetyGuard(profile=SafetyProfile.SAFE_DEBUG)
@@ -267,7 +268,7 @@ class B601Controller:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
-        self.mode: ControlMode = ControlMode.MIT_JOINT
+        self.mode: ControlMode = ControlMode.IDLE
         self._jog_axis: int | None = None
         self._jog_until_s = 0.0
         self.estop_active: bool = False
@@ -343,19 +344,28 @@ class B601Controller:
         self._tcp_rpy: tuple[float, float, float] = bundle0.fk.tcp_rpy
         self._manipulability: float = bundle0.manipulability
 
-        # Enable virtual simulation motors on startup (hardware bus always starts IDLE)
-        self.enable_all()
+        # The server constructs its routes before it starts the control loop.
+        # Bind the one-off simulation startup to this exact initial virtual bus.
+        self._initial_sim_bus: CanTransport | None = self.bus if defer_virtual_enable else None
+        if not defer_virtual_enable:
+            self.enable_all()
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._control_loop, name="b601-ctrl-200hz", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            initial, self._initial_sim_bus = self._initial_sim_bus, None
+            if (initial is self.bus and type(initial) is VirtualRobstrideBus and initial.is_virtual
+                    and initial.is_connected and self.mode == ControlMode.IDLE and not self.estop_active):
+                self.enable_all()
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._control_loop, name="b601-ctrl-200hz", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self.stop_policy()
         self._stop_event.set()
+        with self._lock:
+            self._cancel_policy()
         if self._thread is not None:
             self._thread.join(timeout=1.5)
         try:
@@ -459,6 +469,7 @@ class B601Controller:
 
     def enable_all(self) -> dict[str, Any]:
         with self._lock:
+            self._initial_sim_bus = None
             if self._jog_axis is not None:
                 raise PermissionError("End the commissioning jog before enabling all axes")
             self._check_enable(single=False)
@@ -546,6 +557,7 @@ class B601Controller:
 
     def _stop_all(self, *, reason: str | None, clear_fault: bool) -> dict[str, Any]:
         """Called with the controller lock. Attempt every axis even on partial bus loss."""
+        self._initial_sim_bus = None
         self._cancel_policy()
         self._active_motion = None
         self._traj_playing = False
@@ -605,6 +617,7 @@ class B601Controller:
 
     def enable_joint(self, can_id: int) -> dict[str, Any]:
         with self._lock:
+            self._initial_sim_bus = None
             j = self._joint_by_id(can_id)
             if self._jog_axis is not None:
                 raise PermissionError("End the commissioning jog before enabling another axis")
@@ -619,6 +632,7 @@ class B601Controller:
 
     def disable_joint(self, can_id: int, clear_fault: bool = False) -> dict[str, Any]:
         with self._lock:
+            self._initial_sim_bus = None
             self._cancel_policy()
             j = self._joint_by_id(can_id)
             reset, unsafe = self._disable_checked(j, clear_fault)
