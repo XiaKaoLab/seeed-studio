@@ -40,7 +40,7 @@ from .native_feedback import NativeFeedback
 from .kinematics import B601Kinematics, StateBundle, load_b601_urdf, quintic_blend
 from .kinematics.online_scurve import OnlineSCurvePlanner
 from .kinematics.rnea import B601RNEA
-from .protocol.robstride import CAN_TIMEOUT_TICKS_PER_MS
+from .protocol.robstride import CAN_TIMEOUT_TICKS_PER_MS, decode_active_report
 from .protocol import (
     CanFrame,
     CommunicationType,
@@ -483,25 +483,35 @@ class B601Controller:
             self.logger.log_event("INFO", "motors_enable_all", {"mode": self.mode.value})
             return {"ok": True, "mode": self.mode.value, "safety": self.safety.status_dict()}
 
-    def _disable_checked(self, j: JointControlState, clear_fault: bool) -> tuple[bool, bool]:
-        """Report RESET acknowledgement and unsafe status independently."""
-        frame = encode_disable_frame(self.host_id, j.can_id, clear_fault=clear_fault)
-        try:
-            received = self._send_and_read_status(frame, j, periodic=False)
-        except Exception:
-            received = False
-        if not received:
-            # Invalidate stale RESET so it cannot be reused for zeroing or arming.
-            j.motor_mode = "UNKNOWN"
-            return False, False
-        return j.motor_mode == "RESET", bool(j.faults) or j.temperature >= TEMP_TRIP_C
+    def _disable_targets(self, targets: list[JointControlState],
+                         clear_fault: bool) -> tuple[list[int], list[int]]:
+        """Report missing RESET acknowledgements and unsafe axes independently."""
+        if not self.bus.is_virtual:
+            return self._disable_physical(targets, clear_fault)
+        unconfirmed: list[int] = []
+        unsafe: list[int] = []
+        for j in targets:
+            frame = encode_disable_frame(self.host_id, j.can_id, clear_fault=clear_fault)
+            try:
+                received = self._send_and_read_status(frame, j, periodic=False)
+            except Exception:
+                received = False
+            if not received:
+                j.motor_mode = "UNKNOWN"
+            elif j.faults or j.temperature >= TEMP_TRIP_C:
+                unsafe.append(j.can_id)
+            if j.motor_mode != "RESET":
+                unconfirmed.append(j.can_id)
+        return unconfirmed, unsafe
 
-    def _disable_physical(self, clear_fault: bool) -> tuple[list[int], list[int]]:
-        """Dispatch all Type 4 requests before waiting. No retries, no cached status."""
-        pending: dict[int, tuple[JointControlState, float, float]] = {}
+    def _disable_physical(self, targets: list[JointControlState],
+                          clear_fault: bool) -> tuple[list[int], list[int]]:
+        """Dispatch Type 4 first. Only Type 2 can confirm, queued faults can revoke."""
+        sent: dict[int, tuple[JointControlState, float, float]] = {}
         reset: set[int] = set()
         unsafe: set[int] = set()
-        for j in self.joints:
+        started_at = time.time()
+        for j in targets:
             j.motor_mode = "UNKNOWN"
             tx = encode_disable_frame(self.host_id, j.can_id, clear_fault=clear_fault)
             deadline = time.perf_counter() + CAN_STATUS_TIMEOUT_S
@@ -509,14 +519,25 @@ class B601Controller:
                 self.bus.send(tx)
             except Exception:
                 continue  # A failed transmission must not suppress the next axis.
-            pending[j.can_id] = j, tx.timestamp, deadline
+            sent[j.can_id] = j, tx.timestamp, deadline
 
-        while pending:
-            remaining = max(item[2] for item in pending.values()) - time.perf_counter()
-            if remaining <= 0:
-                break
+        pending = set(sent)
+        # A Type 21 or contradictory status may already be behind the last ACK.
+        # Drain without waiting or extending the original observation window.
+        end = max((item[2] for item in sent.values()), default=0.)
+        drained = False
+        while (remaining := end - time.perf_counter()) > 0:
             try:
-                rx = self.bus.recv(timeout=remaining)
+                if pending:
+                    rx = self.bus.recv(timeout=remaining)
+                else:
+                    errors = self.bus.stats()["error_count"]
+                    rx = self.bus.recv(timeout=0.)
+                    if self.bus.stats()["error_count"] != errors:
+                        break
+                    if rx is None:
+                        drained = True
+                        break
             except Exception:
                 break
             if rx is None:
@@ -526,24 +547,51 @@ class B601Controller:
             if kind == CommunicationType.FAULT_REPORT:
                 unsafe.add(axis)
                 continue
-            if kind != CommunicationType.OPERATION_STATUS or axis not in pending:
+            if kind not in (CommunicationType.OPERATION_STATUS, CommunicationType.ACTIVE_REPORT):
                 continue
-            j, sent_at, deadline = pending[axis]
-            if not sent_at <= rx.timestamp <= time.time() or time.perf_counter() >= deadline:
+            if not 1 <= axis <= len(self.joints):
+                continue
+            # A broadcast report or a different joint's fault can veto a
+            # single-axis stop, but neither can confirm a directed request.
+            if axis in sent:
+                j, sent_at, deadline = sent[axis]
+            else:
+                j, sent_at, deadline = self._joint_by_id(axis), started_at, end
+            if not sent_at <= rx.timestamp <= time.time():
                 continue
             try:
-                status = decode_status_frame(rx, j.model)
+                status = (decode_status_frame(rx, j.model) if kind == CommunicationType.OPERATION_STATUS
+                          else decode_active_report(rx, j.model))
             except ValueError:
+                if axis in sent:
+                    pending.discard(axis)
+                    reset.discard(axis)
+                    j.motor_mode = "UNKNOWN"
                 continue
-            if status.host_id != self.host_id or status.device_id != axis:
+            hazard = status.faults.has_fault or status.temperature >= TEMP_TRIP_C
+            if hazard:
+                unsafe.add(axis)
+            if axis in reset:
+                if hazard or status.mode.name != "RESET":
+                    self._apply_status(j, status)
+                if status.mode.name != "RESET":
+                    reset.remove(axis)
                 continue
-            del pending[axis]
+            if (kind != CommunicationType.OPERATION_STATUS or axis not in pending
+                    or status.host_id != self.host_id):
+                continue
+            pending.remove(axis)
+            if time.perf_counter() >= deadline:
+                continue
             self._apply_status(j, status)
             if j.motor_mode == "RESET":
                 reset.add(axis)
-            if j.faults or j.temperature >= TEMP_TRIP_C:
-                unsafe.add(axis)
-        return [j.can_id for j in self.joints if j.can_id not in reset], sorted(unsafe)
+        if not pending and not drained:
+            # Unreadable or continuously full queue after the last response.
+            for axis in reset:
+                sent[axis][0].motor_mode = "UNKNOWN"
+            reset.clear()
+        return [j.can_id for j in targets if j.can_id not in reset], sorted(unsafe)
 
     def _invalidate_interlocks(self) -> None:
         if self.calibration.interlocks_verified:
@@ -555,7 +603,8 @@ class B601Controller:
             else:
                 self.calibration.save()
 
-    def _stop_all(self, *, reason: str | None, clear_fault: bool) -> dict[str, Any]:
+    def _stop_all(self, *, reason: str | None, clear_fault: bool,
+                  single_failure: dict[str, Any] | None = None) -> dict[str, Any]:
         """Called with the controller lock. Attempt every axis even on partial bus loss."""
         self._initial_sim_bus = None
         self._cancel_policy()
@@ -566,33 +615,25 @@ class B601Controller:
         self.safety.mark_idle()
         if reason:
             self.estop_active = True
-        unconfirmed: list[int] = []
-        unsafe: list[int] = []
-        if self.bus.is_virtual:
-            for j in self.joints:
-                reset, fault = self._disable_checked(j, clear_fault)
-                if not reset:
-                    unconfirmed.append(j.can_id)
-                if fault:
-                    unsafe.append(j.can_id)
-        else:
-            unconfirmed, unsafe = self._disable_physical(clear_fault)
+        unconfirmed, unsafe = self._disable_targets(self.joints, clear_fault)
         self._bumpless_sync()
         for j in self.joints:
             j.tau_ff_user = 0.0
-        ok = not (unconfirmed or unsafe)
+        ok = not (unconfirmed or unsafe or single_failure)
         result: dict[str, Any] = dict(
             ok=ok, mode=self.mode.value, unconfirmed_ids=unconfirmed, unsafe_ids=unsafe,
             reset_ids=[j.can_id for j in self.joints if j.can_id not in unconfirmed],
             mechanical_stop_verified=False,
         )
+        if single_failure:
+            result["single_failure"] = single_failure
         if not reason and ok:
             self.logger.log_event("INFO", "motors_disable_all", {"clear_fault": clear_fault, **result})
             return {**result, "estop": self.estop_active}
 
         self.estop_active = True
         trip = reason or "失能检查失败"
-        if not ok:
+        if unconfirmed or unsafe:
             trip += f"；未确认 RESET 的轴 {unconfirmed}，故障或过温轴 {unsafe}"
         self.safety.last_trip_reason = trip
         self.logger.log_event("CRITICAL", "emergency_stop", {"reason": trip, **result})
@@ -638,12 +679,15 @@ class B601Controller:
             self._initial_sim_bus = None
             self._cancel_policy()
             j = self._joint_by_id(can_id)
-            reset, unsafe = self._disable_checked(j, clear_fault)
-            self.logger.log_event("INFO" if reset and not unsafe else "ERROR", "motor_disable_single",
-                                  {"can_id": can_id, "reset_ack": reset, "unsafe": unsafe})
+            unconfirmed, unsafe = self._disable_targets([j], clear_fault)
+            reset = not unconfirmed
+            evidence = {"can_id": can_id, "reset_ack": reset, "motor_mode": j.motor_mode,
+                        "unsafe": bool(unsafe), "unsafe_ids": unsafe}
+            self.logger.log_event("INFO" if reset and not unsafe else "ERROR",
+                                  "motor_disable_single", evidence)
             if not reset or unsafe:
-                result = self._stop_all(reason=f"J{can_id} 单轴失能检查失败", clear_fault=False)
-                self._invalidate_interlocks()
+                reason = f"J{can_id} 单轴失能检查失败，反馈 {j.motor_mode}，故障或过温轴 {unsafe}"
+                result = self._stop_all(reason=reason, clear_fault=False, single_failure=evidence)
                 return {**result, "ok": False, "can_id": can_id, "motor_mode": j.motor_mode,
                         "faults": j.faults, "single_reset_ack": reset}
             if clear_fault and not j.faults and not self.estop_active:

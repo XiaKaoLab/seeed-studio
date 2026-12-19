@@ -258,6 +258,92 @@ def test_adapter_pair_preserves_channel_and_fault_evidence(arm: B601Controller,
         dual.disconnect()
 
 
+@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize("case", [
+    "clean", "fault", "run", "active_run", "broadcast_run", "hot", "other_hot",
+    "reserved", "drain_io", "active_only", "flood",
+])
+def test_queue_after_stop_cannot_hide_conflicting_evidence(
+        arm: B601Controller, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        case: str, single: bool) -> None:
+    replies: list[CanFrame] = []
+    tx: list[int] = []
+    last_axis = 6 if single else 7
+    if case == "flood":
+        # The receive queue never runs dry. Advance only this module's clock.
+        times = iter(i * .00005 for i in range(500))
+        monkeypatch.setattr("b601_studio.backend.controller.time", SimpleNamespace(
+            time=time.time, perf_counter=lambda: next(times)))
+
+    def status(axis: int, mode: MotorMode = MotorMode.RESET, temp: float = 25.) -> CanFrame:
+        return encode_status_frame(arm.host_id, axis, arm.joints[axis-1].model, 0, 0, 0, temp, mode)
+
+    def send(frame: CanFrame, periodic: bool = False) -> None:
+        assert not periodic
+        assert frame.arbitration_id >> 24 == CommunicationType.DISABLE
+        axis = frame.arbitration_id & 255
+        tx.append(axis)
+        reply = status(axis)
+        first_batch = len(tx) <= (1 if single else 7)
+        if first_batch and case == "active_only" and axis == 6:
+            reply.arbitration_id += (24 - 2) << 24
+        replies.append(reply)
+        if not first_batch or axis != last_axis:
+            return
+        if case == "fault":
+            replies.append(CanFrame((21 << 24) | (6 << 8) | arm.host_id, bytes(8)))
+        elif case == "other_hot":
+            replies.append(status(2, temp=75.))
+        elif case in ("run", "active_run", "broadcast_run", "hot", "reserved"):
+            tail = status(6, MotorMode.RUN if case.endswith("run") else MotorMode.RESET,
+                          75. if case == "hot" else 25.)
+            if case in ("active_run", "broadcast_run"):
+                tail.arbitration_id += (24 - 2) << 24
+                if case == "broadcast_run":
+                    tail.arbitration_id |= 255
+            if case == "reserved":
+                tail.arbitration_id |= 3 << 22
+            replies.extend([tail, status(6)])  # A later RESET cannot erase the conflict.
+
+    def recv(timeout: float) -> CanFrame | None:
+        if replies:
+            return replies.pop(0)
+        if timeout == 0 and case == "drain_io":
+            raise OSError("reader failed after last acknowledgement")
+        if timeout == 0 and case == "flood":
+            return status(6)
+        if timeout:
+            time.sleep(timeout)
+        return None
+
+    monkeypatch.setattr(type(arm.bus), "is_virtual", property(lambda _: False))
+    monkeypatch.setattr(arm.bus, "send", send)
+    monkeypatch.setattr(arm.bus, "recv", recv)
+    result = arm.disable_joint(6) if single else arm.disable_all()
+    assert result["ok"] is (case == "clean")
+    assert result["mechanical_stop_verified"] is False
+    assert arm.estop_active is (case != "clean")
+    if single:
+        assert tx == ([6] if case == "clean" else [6, 1, 2, 3, 4, 5, 6, 7])
+        if case != "clean":
+            assert arm.logger.flush()
+            saved = json.loads((tmp_path/result["blackbox_file"]).read_text(encoding="utf8"))["safety"]
+            assert saved["ok"] is False
+            assert saved["single_failure"] == result["single_failure"]
+            assert saved["single_failure"]["can_id"] == 6
+            if case in ("fault", "hot", "other_hot"):
+                assert saved["single_failure"]["unsafe_ids"] == ([2] if case == "other_hot" else [6])
+    elif case in ("fault", "hot"):
+        assert result["unsafe_ids"] == [6]
+    elif case == "other_hot":
+        assert result["unsafe_ids"] == [2]
+    elif case in ("run", "active_run", "broadcast_run", "reserved", "active_only"):
+        assert result["unconfirmed_ids"] == [6] and 6 not in result["reset_ids"]
+        assert arm.joints[5].motor_mode != "RESET"
+    elif case in ("drain_io", "flood"):
+        assert result["reset_ids"] == []
+
+
 @pytest.mark.parametrize("case", ["lost", "write", "reordered", "fault", "future", "foreign"])
 def test_physical_dispatch_sends_all_before_receiving(arm: B601Controller,
         monkeypatch: pytest.MonkeyPatch, case: str) -> None:
@@ -286,7 +372,11 @@ def test_physical_dispatch_sends_all_before_receiving(arm: B601Controller,
             replies.append(CanFrame((21 << 24) | (3 << 8) | arm.host_id, bytes(8)))
 
     def receive(timeout: float) -> CanFrame | None:
-        assert tx == list(range(1, 8)) and timeout > 0
+        assert tx == list(range(1, 8))
+        if timeout == 0:
+            assert not replies  # Non-blocking check after the last awaited reply.
+            return None
+        assert timeout > 0
         if replies:
             return replies.pop()
         time.sleep(timeout)
