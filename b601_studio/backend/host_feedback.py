@@ -1,12 +1,12 @@
 # PC-driven read-only arm state estimation. BIN2 timestamps describe a batch, not simultaneous axes.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
 import argparse
 import json
 import time
-from dataclasses import asdict
+from math import isfinite
 from typing import Any
 
 import numpy as np
@@ -22,18 +22,22 @@ def run(link: FeedbackLink, count: int, observer: Any) -> dict[str, Any]:
     if not 2 <= count <= 200 or link.modes != [0]*7 or link.timeout_raw != [REPAIR_RAW]*7:
         raise ValueError("Invalid sample count or configuration")
     rows = []
+    batch = getattr(observer, "update_batch", None)
     for _ in range(count):
         sample = link.sample()
         t = sample.completed_us
-        if len(sample.q_rad) != 7 or not np.isfinite(sample.q_rad).all():
+        if len(sample.q_rad) != 7 or not all(map(isfinite, sample.q_rad)):
             raise ValueError("Invalid joint positions")
         if sample.rtt_us >= 15000 or (rows and not 0 < t-rows[-1]["completed_us"] < 15000):
             raise ValueError("Stale feedback")
         start = time.perf_counter_ns()
-        events = [(t, i+1, q) for i, q in enumerate(sample.q_rad[:6])]
-        state, sd = observer.update(t, events)
+        if batch is not None:
+            state, sd = batch(t, sample.q_rad[:6])
+        else:
+            events = [(t, i+1, q) for i, q in enumerate(sample.q_rad[:6])]
+            state, sd = observer.update(t, events)
         compute_us = (time.perf_counter_ns()-start)/1000
-        rows.append(dict(**asdict(sample), compute_us=compute_us, state=state, sd=sd))
+        rows.append(dict(**vars(sample), compute_us=compute_us, state=state, sd=sd))
     fields = {k: [r[k] for r in rows] for k in ("duration_us", "rtt_us", "compute_us")}
     fields["gap_us"] = np.diff([r["completed_us"] for r in rows]).tolist()
     return dict(samples=count, motion_tx=0, clock="batch completion, raw encoder coordinates",

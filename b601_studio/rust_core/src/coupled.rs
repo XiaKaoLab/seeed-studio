@@ -1,5 +1,5 @@
-// Offline 18-state inertial Kalman filter with asynchronous scalar observations.
-// Created on 2026-12-18
+// Batch and asynchronous 18-state inertial Kalman filter with asynchronous scalar observations.
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 use super::*;
 use pyo3::types::PyList;
@@ -130,22 +130,29 @@ impl Estimate {
     }
 
     fn check(&mut self) -> PyResult<()> {
-        let mut l = [[0.; 18]; 18];
+        // Factor the upper triangle in scratch space, updating contiguous row tails.
+        let mut u = [[0.; 18]; 18];
         for i in 0..18 {
-            for j in 0..=i {
-                let mut a = (self.p[i][j] + self.p[j][i]) * 0.5;
+            for j in i..18 {
+                let a = (self.p[i][j] + self.p[j][i]) * 0.5;
                 self.p[i][j] = a;
                 self.p[j][i] = a;
-                for k in 0..j {
-                    a -= l[i][k] * l[j][k];
-                }
-                if i == j {
-                    if !a.is_finite() || a <= 0. || !self.x[i].is_finite() {
-                        return Err(PyValueError::new_err("invalid posterior"));
-                    }
-                    l[i][j] = a.sqrt();
-                } else {
-                    l[i][j] = a / l[j][j];
+                u[i][j] = a;
+            }
+        }
+        for i in 0..18 {
+            let pivot = u[i][i];
+            if !pivot.is_finite() || pivot <= 0. || !self.x[i].is_finite() {
+                return Err(PyValueError::new_err("invalid posterior"));
+            }
+            let root = pivot.sqrt();
+            for j in i + 1..18 {
+                u[i][j] /= root;
+            }
+            let row = u[i];
+            for j in i + 1..18 {
+                for k in j..18 {
+                    u[j][k] -= row[j] * row[k];
                 }
             }
         }
@@ -162,6 +169,33 @@ impl Arm18 {
     #[getter]
     fn p(&self) -> Cov {
         self.state.p
+    }
+    // BIN2 gives one completion stamp for all six arm joints. Gripper excluded.
+    fn update_batch(&mut self, stamp: u64, q: Q) -> PyResult<(State, State)> {
+        if stamp <= self.state.us
+            || self
+                .state
+                .last
+                .iter()
+                .any(|&prev| prev != 0 && stamp - prev >= 15000)
+            || q.iter()
+                .any(|v| !v.is_finite() || v.abs() > 4. * std::f64::consts::PI)
+        {
+            return Err(PyValueError::new_err("invalid or stale batch"));
+        }
+        let mut s = self.state;
+        if s.us == 0 {
+            s.us = stamp;
+        } else {
+            s.advance(stamp, &self.noise()?);
+        }
+        for (k, value) in q.into_iter().enumerate() {
+            s.observe(k, value, self.variance);
+        }
+        s.last = [stamp; 6];
+        s.check()?;
+        self.state = s;
+        Ok((s.x, std::array::from_fn(|i| s.p[i][i].sqrt())))
     }
     fn update(&mut self, target_us: u64, events: &Bound<'_, PyList>) -> PyResult<(State, State)> {
         let mut s = self.state;

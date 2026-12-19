@@ -1,5 +1,5 @@
 # Offline covariance, causality and independent baseline regressions.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
@@ -62,3 +62,24 @@ def test_native_parity() -> None:
     np.testing.assert_allclose(model.update(tick+1000, []), ref.update(tick+1000, []), atol=1e-10)
     with pytest.raises(ValueError):
         model.update(tick+15000, [])
+
+
+def test_native_batch_matches_events_and_rejects_bad_input() -> None:
+    from b601_studio.backend.coupled_filter import native_filter
+
+    try:
+        batch, events = native_filter(), native_filter()
+    except RuntimeError:
+        pytest.skip("optional native filter not built")
+    if not hasattr(batch, "update_batch"):
+        pytest.skip("older optional DLL")
+    for stamp in range(4300, 430001, 4300):
+        q = tuple(float(np.sin(stamp * 1e-5 + i)) for i in range(6))
+        expected = events.update(stamp, [(stamp, i+1, v) for i, v in enumerate(q)])
+        np.testing.assert_array_equal(batch.update_batch(stamp, q), expected)
+        np.testing.assert_array_equal(batch.p, events.p)
+    for dt, value in ((0, 0.), (15000, 0.), (4300, float("nan")), (4300, 13.)):
+        with pytest.raises(ValueError):
+            batch.update_batch(stamp + dt, (value,) * 6)
+        assert list(batch.last) == [stamp] * 6
+        np.testing.assert_array_equal(batch.p, events.p)
