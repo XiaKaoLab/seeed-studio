@@ -1,4 +1,4 @@
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Unit tests for Stage 2 cold-start commissioning, calibration persistence, and exit gates."""
 
@@ -143,5 +143,35 @@ def test_jog_rejects_unverified_transport_before_tx(tmp_path: Path, monkeypatch:
             patch.setattr(ctrl, "bus", object())
             with pytest.raises(PermissionError):
                 ctrl.safe_single_axis_jog(6, .5)
+    finally:
+        ctrl.stop()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_j6_quantized_effort_budget(sign: int) -> None:
+    from b601_studio.backend.config import B601_RS_JOINTS
+    from b601_studio.backend.protocol.robstride import encode_mit_frame
+    from b601_studio.backend.safety import SafetyGuard
+
+    guard = SafetyGuard()
+    spec = B601_RS_JOINTS[5]
+    assert guard.max_torque_for(spec) == 7.
+    frame = encode_mit_frame(6, spec.motor_model, 0., kp=10., kd=1., torque=sign*6.)
+    assert guard.jog_effort_allowed(spec, frame, 0., 0.)
+    assert not guard.jog_effort_allowed(spec, frame, -sign*.08, -sign*.4)
+    assert not guard.jog_effort_allowed(spec, frame, float("nan"), 0.)
+
+
+def test_j6_disconnect_latches_stop(tmp_path: Path) -> None:
+    import time
+    ctrl = B601Controller(logs_dir=tmp_path, calibration_path=tmp_path / "cal.json")
+    try:
+        ctrl.disable_all()
+        ctrl.safe_single_axis_jog(6, .5)
+        ctrl._step_once(time.perf_counter(), .005)
+        ctrl.bus.disconnect()
+        ctrl._step_once(time.perf_counter(), .005)
+        assert ctrl.estop_active and ctrl.mode.value == "IDLE" and ctrl._jog_axis is None
+        assert "unconfirmed" in ctrl.safety.last_trip_reason
     finally:
         ctrl.stop()

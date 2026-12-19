@@ -1,5 +1,5 @@
 # B601-RS simulation policy deployment and CAN fault interlocks.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Real-time 200 Hz Control Loop, Safety Interlocks & Latency Telemetry for B601-RS."""
 
@@ -1310,6 +1310,8 @@ class B601Controller:
         started = clock()
         with self._lock:
             if not self.bus.is_connected:
+                if self._jog_axis is not None:
+                    self.emergency_stop("Jog bus disconnected, motor stop unconfirmed")
                 return
 
             locked = clock()
@@ -1520,6 +1522,11 @@ class B601Controller:
                             torque=safe_cmd.tau_ff * dir_sign,
                         )
                     )
+
+                    if self._jog_axis == 6 and j.can_id == 6 and not self.safety.jog_effort_allowed(
+                            j.spec, tx_batch[-1], self._to_motor_rad(j, j.q_actual), j.dq_actual * dir_sign):
+                        self.emergency_stop("J6 jog MIT torque reference outside SAFE_DEBUG")
+                        return
 
                 # Pipelined 7-axis batch TX -> batch RX (eliminates 6 serial USB round-trips)
                 t_can0 = clock()

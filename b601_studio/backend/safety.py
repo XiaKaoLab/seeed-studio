@@ -1,5 +1,5 @@
 # Per-axis MIT safety filtering and runtime interlocks.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Runtime Safety Interlocks, Soft Limits, Slew-Rate Limiting, and CAN Watchdog.
 
@@ -34,6 +34,7 @@ from .config import (
     WATCHDOG_TIMEOUT_S,
 )
 from .protocol import MODEL_LIMITS
+from .protocol.robstride import CanFrame, decode_mit_frame
 
 
 class SafetyProfile(str, Enum):
@@ -144,6 +145,15 @@ class SafetyGuard:
         if spec.is_gripper:
             return spec.max_effort  # Gripper always force-limited to 3.5 Nm
         return spec.max_effort * self.limits.torque_scale
+
+    def jog_effort_allowed(self, spec: JointSpec, frame: CanFrame,
+                           position_rad: float, velocity_rad_s: float) -> bool:
+        """Check the quantized MIT reference at the last measured motor state only."""
+        cmd = decode_mit_frame(frame, spec.motor_model)
+        effort_nm = (cmd.kp * (cmd.position - position_rad)
+                     + cmd.kd * (cmd.velocity - velocity_rad_s) + cmd.torque)
+        return (self.profile == SafetyProfile.SAFE_DEBUG and cmd.device_id == spec.can_id
+                and math.isfinite(effort_nm) and abs(effort_nm) <= self.max_torque_for(spec))
 
     def max_kp_for(self, spec: JointSpec) -> float:
         base_kp = 180.0 if spec.motor_model == "rs-06" else 60.0
