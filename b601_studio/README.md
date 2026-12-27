@@ -22,6 +22,49 @@ cd b601_studio/frontend
 npm run dev
 ```
 
+## Studio 对话和工具
+
+右侧「对话」与「手动控制」共用当前机械臂。顶栏「仿真 / 实机」通过工作台已有的 CAN 接口切换，实机默认使用 T-2CAN 的 COM10，可在底部「总线」设置。物理连接进入 IDLE，保持 SAFE_DEBUG。一个串口只能由一个工作台进程占用。
+
+默认模型为 JACK 上的 `TaichuAI/ZDTaichu5.1-4B`。启动前可用 `B601_TAICHU_URL` 覆盖 `http://192.168.5.213:18051/v1`。Python 需要 `httpx`，有密钥的自定义服务另需 `keyring`。建议从本机打开工作台。开发时如需另开仿真实例，运行 `python b601_studio/run.py --port 8603`。
+
+| 对话命令 | 功能 |
+| --- | --- |
+| `/tools` | 查看两个工具、各技能的开放范围，选用后再发送问题或动作 |
+| `/mcp` | 从本实例的 `/mcp` 读取 `tools/list`，展开参数定义 |
+| `/model` | 选择模型，切换后清空旧会话 |
+| `/login` | 注册 OpenAI Chat Completions 兼容服务，实际测试一次后保存，API Key 存入系统凭据库 |
+
+- 默认「器灵」模式同时开放视觉和控臂。Harness 将本轮画面、关节角度、末端坐标和仿真抓持反馈提供给选定的模型，由模型用第一人称概述观察和动作意图。未就绪时只读。仿真中说「找到方块并夹取它」会请求夹取后保持，明确要求搬运时才继续放置。
+- 输入区的脑形按钮可填写本轮引导。生成中输入补充要求并按 Enter，会在同一帧和同一目标上重新生成。已下发的动作无法通过引导撤回。工具卡按实时反馈展示阶段。普通仿真使用距离判定，接触仿真使用接触反馈。
+- `tool:camera` 在发送时读取一帧。仿真使用 3D 画布，实机使用 D415 RGB。「视觉问答」另支持图片与 MP4 上传，直接调用 JACK。
+- `tool:control_arm` 使用现有 EmbodiedLLMHarness，每次解析一个动作，支持待机、前探、竖直、收纳、夹爪开度、笛卡尔目标和急停。仿真还支持当前场景抓放。仅在已使能的 MIT 模式下接收动作。紧急停止请直接使用顶栏急停按钮。工具卡片的「已下发」表示控制器已接受请求，姿态、夹爪和末端移动由前端根据反馈判断是否到位。
+- JACK 通过 `/api/harness/stream` 向对话区逐段返回公开的思考摘要和正文。控臂只在完整指令通过 Harness 检查后下发。停止生成无法撤销已下发的动作。自定义模型目前整条返回。
+- 「仅对话」不会下发动作。对话只保留在当前页面，提交时携带最近四轮的文字摘要，最多 1500 字符。控臂时，选定的模型会收到任务和机械臂状态。切换连接后重新开始对话。
+
+### 定时动作块
+
+在已使能的 MIT 模式下输入 `/chunk`，或点工具目录的 `tool:action_chunk` 填入 JSON。直接发送下列 JSON 可预览计划。将 `preview` 改成 `false` 即播放一次，省略该字段也会播放。直接输入跳过模型，工具卡的调用详情会显示结构化输入和输出。
+
+```json
+{
+  "preview": true,
+  "start_s": 1,
+  "frames": [
+    {"at_s": 3, "preset": "ready"},
+    {"at_s": 4, "gripper": 0.4},
+    {"at_s": 5, "hold": true},
+    {"at_s": 7, "preset": "home"}
+  ]
+}
+```
+
+时间从控制器启动本块算起，单位为秒。上例先等待 1 秒，再用 2 秒前探。每帧的 `at_s` 是相对本块起点的累计目标时间，必须递增。每块 1 至 32 帧。预设支持 `home`、`ready`、`upright`、`fold`，可覆盖夹爪开度。独立的 `joints` 数组依次给出六个弧度角和一个 0 到 1 的夹爪开度。输出 `segments` 列出每段起止时间、名称与七轴目标。播放结束只代表轨迹时间走完，到位以关节反馈为准。
+
+本机接口 `POST /api/harness/action-chunk` 请求体包含 `backend`、`virtual` 和 `input`。前两项取自 `/api/state` 的 `bus`，最后一项为上面的 JSON 对象。返回 `args`、`output` 和 `executed`。动作块使用临时轨迹，保留手动录制的路点。
+
+注册信息保存在当前用户的 `%LOCALAPPDATA%\B601Studio\models.json`。可选的 Pi AI 流式适配使用 Node.js 和 `@earendil-works/pi-ai`，本机验证版本为 1.9.1。默认从 npm 全局 Pi 安装查找，其他布局请设置 `B601_PI_AI_DIR` 指向 pi-ai 包目录。内置 HTTP MCP 跟随当前服务端口，独立 stdio MCP 通过 `B601_STUDIO_URL` 指定目标，默认连接 8601。
+
 ## 虚拟抓取策略的 PyO3 加速
 
 从项目根目录运行以下命令。Windows 上先停止正在使用 DLL 的工作台服务。使用同一个 Python 3.11+ 环境构建并运行服务。
@@ -74,6 +117,7 @@ python b601_studio/run.py
    - Windows PEAK PCAN：选择 `pcan`，通道 `PCAN_USBBUS1`
    - CandleLight / gs_usb：选择 `gs_usb`，通道 `0`
    - 串口转 CAN：选择 `slcan`，通道 `COM3`
+   - LILYGO T-2CAN BRIDGE1：选择 `t2can`，通道 `COM10`
 4. 点击 **连接所选总线**（安全机制：切换至真机后默认处于 **失能 IDLE** 状态），先点 **扫描总线 (Type 0)** 确认 ID 1–7 全部在线，确认周围清空后再点击右上角 **使能电机**。
 
 ## 单元测试

@@ -1,5 +1,5 @@
 # Verify STOP attribution, fail-closed partial shutdown and isolated fault injection.
-# Created on 2026-12-19
+# Created on 2026-12-19, updated 2026-12-25
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
@@ -152,7 +152,7 @@ def test_unknown_survives_next_idle_tick(arm: B601Controller, monkeypatch: pytes
 def test_late_good_reply_must_not_erase_silence(arm: B601Controller) -> None:
     arm.safety.mark_active(100.)
     assert arm.safety.evaluate_motor_health(6, 30., [], True, now=100.05) is None
-    trip = arm.safety.evaluate_motor_health(6, 30., [], True, now=100.101)
+    trip = arm.safety.evaluate_motor_health(6, 30., [], True, now=100.151)
     assert trip and "超时" in trip
 
 
@@ -165,7 +165,7 @@ def test_stalled_loop_dispatches_only_stop_on_resume(arm: B601Controller,
         sent.append(frame.arbitration_id >> 24)
         send(frame, **kwargs)
     monkeypatch.setattr(arm.bus, "send", observe)
-    arm._step_once(100.051, .005)
+    arm._step_once(100.101, .005)
     assert sent == [4]*7
     assert arm.estop_active and "超时" in str(arm.safety.last_trip_reason)
 
@@ -185,7 +185,7 @@ def test_active_loop_rejects_invalid_feedback(arm: B601Controller,
         return frames
     monkeypatch.setattr(arm.bus, "exchange_batch", invalid)
     arm.safety.mark_active(100.)
-    for i in range(1 if case == "reserved" else 3):
+    for i in range(1 if case == "reserved" else 22):  # 0 through 105 ms
         assert not arm.estop_active
         arm._step_once(100.+i*.005, .005)
     assert arm.estop_active and arm.mode is ControlMode.IDLE
@@ -271,7 +271,7 @@ def test_queue_after_stop_cannot_hide_conflicting_evidence(
     last_axis = 6 if single else 7
     if case == "flood":
         # The receive queue never runs dry. Advance only this module's clock.
-        times = iter(i * .00005 for i in range(500))
+        times = iter(i * .00005 for i in range(1500))
         monkeypatch.setattr("b601_studio.backend.controller.time", SimpleNamespace(
             time=time.time, perf_counter=lambda: next(times)))
 

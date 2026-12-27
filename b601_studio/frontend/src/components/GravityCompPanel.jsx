@@ -30,12 +30,39 @@ export default function GravityCompPanel({ telemetry, onToast, offline }) {
   }
 
   const [gainDraft, setGainDraft] = useState(null);
+  const [fricDraft, setFricDraft] = useState(null);
   const gain = gainDraft !== null ? gainDraft : (telemetry?.gravity?.gain ?? 1.0);
+  const dyn = telemetry?.dynamics;
+  const gmo = telemetry?.gmo;
+  const isVirtual = telemetry?.bus?.virtual === true;
+  const kneeOn = isVirtual ? dyn?.rs06_knee_in_sim === true : (dyn?.rs06_knee_enabled ?? true);
+  const passiveFricOn = dyn?.use_passive_load_friction ?? true;
+  const fricScale = fricDraft !== null ? fricDraft : (dyn?.fric_scale ?? 0.45);
+  const gmoOn = gmo?.enabled ?? true;
+  const fExtNorm = gmo?.f_ext_norm_n ?? 0;
   const armJoints = (telemetry?.joints ?? []).slice(0, 6);
 
   async function handleGainChange(val) {
     setGainDraft(val);
     await apiPost("/api/gravity", { gain: val });
+  }
+
+  async function updateDynamics(patch, toastMsg) {
+    try {
+      await apiPost("/api/dynamics/options", patch);
+      if (toastMsg) onToast(toastMsg);
+    } catch (err) {
+      onToast(err.message);
+    }
+  }
+
+  async function handleZeroGmo() {
+    try {
+      await apiPost("/api/gmo/zero");
+      onToast("GMO 静止外力零偏已校准");
+    } catch (err) {
+      onToast(err.message);
+    }
   }
 
   async function handleNudge(canId, torqueNm) {
@@ -99,6 +126,84 @@ export default function GravityCompPanel({ telemetry, onToast, offline }) {
             <span>1.0 平衡</span>
             <span>1.4</span>
           </div>
+        </div>
+      </div>
+
+      <div className="control-block">
+        <div className="section-subhead">
+          <span>Model C2 &amp; 无源摩擦</span>
+          <span className="mono muted">F {fExtNorm.toFixed(2)} N</span>
+        </div>
+        <div className="btn-row" style={{ marginBottom: 8 }}>
+          <button
+            type="button"
+            className={`chip-toggle ${kneeOn ? "active" : ""}`}
+            disabled={offline}
+            title="RS-06 高力矩 (>7.5 N·m) 零位锚定非线性拐点补偿"
+            onClick={() =>
+              updateDynamics(
+                isVirtual ? { rs06_knee_enabled: true, rs06_knee_in_sim: !kneeOn } : { rs06_knee_enabled: !kneeOn },
+                !kneeOn ? "Model C2 拐点补偿：开" : "Model C2 拐点补偿：关"
+              )
+            }
+          >
+            <span>C2 拐点 {kneeOn ? "开" : "关"}</span>
+          </button>
+          <button
+            type="button"
+            className={`chip-toggle ${passiveFricOn ? "active" : ""}`}
+            disabled={offline}
+            title="非对称负载相关无源摩擦（零 Stribeck，斜率 ≤ 0.65 Kd）"
+            onClick={() =>
+              updateDynamics(
+                { use_passive_load_friction: !passiveFricOn },
+                !passiveFricOn ? "已切换无源负载摩擦" : "已切换基础对称摩擦"
+              )
+            }
+          >
+            <span>无源摩擦 {passiveFricOn ? "开" : "关"}</span>
+          </button>
+        </div>
+        <div className="slider-field" style={{ marginBottom: 8 }}>
+          <div className="slider-head">
+            <span>摩擦补偿比例</span>
+            <strong className="mono">{Number(fricScale).toFixed(2)}</strong>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.05"
+            value={fricScale}
+            disabled={offline || !passiveFricOn}
+            style={{ "--pct": `${Math.max(0, Math.min(100, fricScale * 100))}%` }}
+            onPointerUp={() => setFricDraft(null)}
+            onBlur={() => setFricDraft(null)}
+            onChange={(e) => {
+              const v = parseFloat(e.target.value);
+              setFricDraft(v);
+              updateDynamics({ fric_scale: v });
+            }}
+          />
+        </div>
+        <div className="btn-row">
+          <button
+            type="button"
+            className={`btn btn-subtle btn-sm ${gmoOn ? "active-state" : ""}`}
+            disabled={offline}
+            onClick={() => updateDynamics({ gmo_enabled: !gmoOn }, !gmoOn ? "降噪 GMO 观测器：开" : "降噪 GMO 观测器：关")}
+          >
+            降噪 GMO {gmoOn ? "开" : "关"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-subtle btn-sm"
+            disabled={offline || !gmoOn}
+            title="静止状态下采集当前残差作为零外力基线"
+            onClick={handleZeroGmo}
+          >
+            GMO 归零
+          </button>
         </div>
       </div>
 

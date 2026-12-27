@@ -1,5 +1,5 @@
 /* Studio design tokens and cycle profiling display.
- * Created on 2026-12-18
+ * Created on 2026-12-18, updated 2026-12-25
  * @author: https://github.com/Linmoqian
  */
 :root {
@@ -120,6 +120,11 @@ body,
   border-radius: var(--radius-pill);
 }
 
+.arm-target {display:flex;gap:2px;padding:3px;border-radius:20px;background:var(--surface-muted)}
+.arm-target button {font:inherit;font-size:12px;padding:4px 9px;border-radius:18px;white-space:nowrap;cursor:pointer;color:var(--ink-muted);background:transparent;border:0}
+.arm-target button[aria-pressed=true] {background:var(--ink);color:white;opacity:1;cursor:default}
+.arm-target button:last-child[aria-pressed=true] {background:var(--danger)}
+@media(max-width:1280px){.topbar .kbd-mini{display:none}.topbar .mode-btn{padding:0 7px}}
 .brand-mark {
   width: 8px;
   height: 8px;

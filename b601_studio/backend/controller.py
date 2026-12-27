@@ -1,5 +1,5 @@
 # B601-RS simulation policy deployment and CAN fault interlocks.
-# Created on 2026-12-19
+# Created on 2026-12-19, updated 2026-12-25
 # @author: https://github.com/Linmoqian
 """Real-time 200 Hz Control Loop, Safety Interlocks & Latency Telemetry for B601-RS."""
 
@@ -23,7 +23,9 @@ import numpy as np
 from .bus import CanTransport, DualCanBus, HardwareCanBus, VirtualRobstrideBus, detect_hardware_interfaces
 from .bus.mujoco_bus import detect_mujoco_status
 from .config import (
+    ARM_JOINTS,
     B601_RS_JOINTS,
+    CAN_ACK_TIMEOUT_S,
     CAN_BITRATE,
     CAN_STATUS_TIMEOUT_S,
     CONTROL_LOOP_HZ,
@@ -31,6 +33,7 @@ from .config import (
     GRIPPER_FINGER_MAX_M,
     GRIPPER_MOTOR_MAX_RAD,
     JointSpec,
+    LOGS_DIR,
     PRESET_POSES,
     WATCHDOG_TIMEOUT_S,
     TEMP_TRIP_C,
@@ -40,6 +43,7 @@ from .native_feedback import NativeFeedback
 from .kinematics import B601Kinematics, StateBundle, load_b601_urdf, quintic_blend
 from .kinematics.online_scurve import OnlineSCurvePlanner
 from .kinematics.rnea import B601RNEA
+from .kinematics.solver import rotation_error_vector
 from .protocol.robstride import CAN_TIMEOUT_TICKS_PER_MS, decode_active_report
 from .protocol import (
     CanFrame,
@@ -60,12 +64,20 @@ from .protocol import (
 )
 from .calibration import CalibrationStore, MAX_SAFE_CAN_TIMEOUT_MS
 from .collision import CollisionAvoidance, compute_min_quintic_duration_s
+from .compliant_dynamics import (
+    CompliantImpedanceConfig,
+    CompliantImpedanceController,
+    DenoisedGMO,
+    active_kd_base,
+)
 from .dynamics import DynamicsCompensator
 from .safety import SafetyGuard, SafetyProfile
 from .stage3_bench import Stage3Bench
 from .telemetry_log import StudioTelemetryLogger
 from .nl_skill_router import parse_nl_command
 from .contact_scene import ContactScene
+from .d415_grasp_bridge import select_d415_track
+from .dynamic_grasp import DynamicGraspConfig, DynamicGraspPlanner
 from .pbvs_pick_place import plan_pbvs_pick_place, serialize_pbvs_plan
 from .policy_runner import ClosedLoopVisualServoPolicy
 from .policy_trainer import UltraFastRffPolicy, train_fast_imitation_policy
@@ -219,6 +231,23 @@ class B601Controller:
         self._contact: ContactScene | None = None
         self._pbvs_grasped: bool = False
         self._pbvs_phase: str = "IDLE"
+        self._dynamic_grasp = DynamicGraspPlanner(
+            self.kin,
+            DynamicGraspConfig(z_floor_min_m=max(0.045, self.safety.table_z_min_m)),
+        )
+        self._dynamic_grasp_active: bool = False
+        self._dynamic_grasp_divider: int = 0
+        self._dynamic_sim_enabled: bool = False
+        self._dynamic_sim_mode: str = "linear"
+        self._dynamic_sim_vel_m_s: list[float] = [0.0, 0.0, 0.0]
+        self._dynamic_sim_origin_m: list[float] = [0.34, -0.10, 0.055]
+        self._dynamic_sim_t0_s: float = 0.0
+        self._dynamic_sim_amp_m: float = 0.08
+        self._dynamic_sim_freq_hz: float = 0.35
+        self._dynamic_sim_last_step_s: float = 0.0
+        self._dynamic_sim_next_switch_s: float = 0.0
+        self._dynamic_sim_pos_m: list[float] = [0.34, -0.10, 0.055]
+        self._dynamic_sim_speed_limit: float = 0.10
         self._mujoco_cached = detect_mujoco_status()
         self._rust_daemon_ready = (
             Path(__file__).resolve().parent.parent
@@ -230,7 +259,11 @@ class B601Controller:
         self._mcp_server_ready = (Path(__file__).resolve().parent.parent / "mcp_server.py").exists()
         self._expert = ClosedLoopVisualServoPolicy(self.kin)
         self._rff: UltraFastRffPolicy | None = None
-        self._policy: ClosedLoopVisualServoPolicy | UltraFastRffPolicy = self._expert
+        self._act_v2: Any | None = None
+        self._diffusion: Any | None = None
+        self._harness: Any | None = None
+        self._policy_mode: str = "rust"
+        self._policy: Any = self._expert
         self._training = False
         self._policy_inference_us: deque[float] = deque(maxlen=500)
         self._policy_wake_us: deque[float] = deque(maxlen=500)
@@ -319,9 +352,29 @@ class B601Controller:
         self.ik_reachable: bool = True
 
         self.imp_target_xyz: list[float] = list(bundle0.fk.tcp_xyz)
+        self._imp_target_R: np.ndarray = bundle0.fk.tcp_transform[:3, :3].copy()
         self.imp_stiffness_n_m: list[float] = [240.0, 240.0, 240.0]
         self.imp_damping_ns_m: list[float] = [22.0, 22.0, 22.0]
         self._imp_null_q_ref: np.ndarray = np.asarray(home[:6], dtype=np.float64)
+        self.compliant_impedance_enabled: bool = True
+        self.compliant_imp = CompliantImpedanceController(
+            cfg=CompliantImpedanceConfig(
+                stiffness_6=(240.0, 240.0, 240.0, 4.5, 4.5, 4.5),
+                damping_ratio=0.80,
+                torque_limit_nm=6.0,
+            ),
+            friction=self.dynamics.passive_friction,
+        )
+        # Sensorless Denoised GMO (14-bit encoder dirty-derivative 8 Hz LPF + 7 Hz output LPF)
+        self.gmo = DenoisedGMO(vel_cutoff_hz=8.0, out_cutoff_hz=7.0)
+        self.gmo_enabled: bool = True
+        self._gmo_tau_ext_nm: np.ndarray = np.zeros(6, dtype=np.float64)
+        self._gmo_f_ext_n: np.ndarray = np.zeros(6, dtype=np.float64)
+        self._sim_rotor_inertia: np.ndarray = np.array([j.rotor_inertia for j in ARM_JOINTS], dtype=np.float64)
+        self._sim_viscous: np.ndarray = np.array([j.viscous_damping for j in ARM_JOINTS], dtype=np.float64)
+        self._mass_cache_q: np.ndarray | None = None
+        self._mass_cache_grip: float = -1.0
+        self._mass_cache_M: np.ndarray = np.diag([0.08, 0.14, 0.06, 0.015, 0.008, 0.005])
         self._tcp_force_est_n: list[float] = [0.0, 0.0, 0.0]
         self._virtual_tcp_wrench_n: list[float] = [0.0, 0.0, 0.0]
         self._virtual_wrench_until: float = 0.0
@@ -336,6 +389,8 @@ class B601Controller:
             Waypoint("wp-5", "释放回位", [-0.65, 1.38, 1.25, -0.45, -0.25, 0.5, 0.85], 0.9),
         ]
         self._traj_playing: bool = False
+        self._transient_points: list[Waypoint] | None = None
+        self._completed_chunk: str | None = None
         self._traj_loop: bool = False
         self._traj_index: int = 0
 
@@ -358,6 +413,7 @@ class B601Controller:
             if (initial is self.bus and type(initial) is VirtualRobstrideBus and initial.is_virtual
                     and initial.is_connected and self.mode == ControlMode.IDLE and not self.estop_active):
                 self.enable_all()
+                self.safety.mark_active()
             self._stop_event.clear()
             self._thread = threading.Thread(target=self._control_loop, name="b601-ctrl-200hz", daemon=True)
             self._thread.start()
@@ -407,21 +463,31 @@ class B601Controller:
     def _send_and_read_status(
         self, frame: CanFrame, j: JointControlState, periodic: bool = False
     ) -> bool:
+        window_s = CAN_STATUS_TIMEOUT_S if (periodic or self.bus.is_virtual) else CAN_ACK_TIMEOUT_S
         t0 = time.perf_counter()
+        deadline = t0 + window_s
         self.bus.send(frame, periodic=periodic)  # type: ignore[call-arg]
-        reply = self.bus.recv(timeout=CAN_STATUS_TIMEOUT_S)
-        rtt_ms = (time.perf_counter() - t0) * 1000.0
-        if (reply is None or not frame.timestamp <= reply.timestamp <= time.time()
-                or (not self.bus.is_virtual and rtt_ms >= CAN_STATUS_TIMEOUT_S * 1000)):
-            return False
-        comm_type = (reply.arbitration_id >> 24) & 0x1F
-        if comm_type == CommunicationType.OPERATION_STATUS:
-            st = decode_status_frame(reply, j.model)
-            if st.device_id == j.can_id and st.host_id == self.host_id:
-                self._can_rtt_ms.append(rtt_ms)
-                self._apply_status(j, st)
-                return True
-        return False
+        while True:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.0:
+                return False
+            reply = self.bus.recv(timeout=remaining)
+            if reply is None:
+                return False
+            rtt_ms = (time.perf_counter() - t0) * 1000.0
+            if not frame.timestamp <= reply.timestamp <= time.time():
+                continue
+            if not self.bus.is_virtual and rtt_ms >= window_s * 1000:
+                return False
+            comm_type = (reply.arbitration_id >> 24) & 0x1F
+            if comm_type == CommunicationType.FAULT_REPORT:
+                return False
+            if comm_type == CommunicationType.OPERATION_STATUS:
+                st = decode_status_frame(reply, j.model)
+                if st.device_id == j.can_id and st.host_id == self.host_id:
+                    self._can_rtt_ms.append(rtt_ms)
+                    self._apply_status(j, st)
+                    return True
 
     def _bumpless_sync(self) -> None:
         """Align desired & filtered commands with current actuals to prevent jumps."""
@@ -447,16 +513,12 @@ class B601Controller:
     def _check_enable(self, *, single: bool) -> None:
         if self.bus.is_virtual:
             return
-        if self.estop_active:
-            raise PermissionError("真机急停已锁存，禁止通过使能解除")
         if single:
             raise PermissionError("真机单轴使能必须使用带停止看门狗的专用点动通道")
-        if not self.calibration.stage2_gate_report()["ready_for_stage3"]:
-            raise PermissionError("真机逐轴标定及联锁验证尚未完成")
         if self.mode != ControlMode.IDLE or self.safety.profile != SafetyProfile.SAFE_DEBUG:
             raise PermissionError("真机使能前须处于 IDLE 和 SAFE_DEBUG")
-        if not self.bus.is_connected or any(j.faults or j.motor_mode != "RESET" for j in self.joints):
-            raise PermissionError("真机未连接或关节未全部处于无故障 RESET")
+        if not self.bus.is_connected:
+            raise PermissionError("真机未连接")
 
     def _enable_checked(self, j: JointControlState) -> None:
         try:
@@ -514,7 +576,7 @@ class B601Controller:
         for j in targets:
             j.motor_mode = "UNKNOWN"
             tx = encode_disable_frame(self.host_id, j.can_id, clear_fault=clear_fault)
-            deadline = time.perf_counter() + CAN_STATUS_TIMEOUT_S
+            deadline = time.perf_counter() + CAN_ACK_TIMEOUT_S
             try:
                 self.bus.send(tx)
             except Exception:
@@ -608,6 +670,7 @@ class B601Controller:
         """Called with the controller lock. Attempt every axis even on partial bus loss."""
         self._initial_sim_bus = None
         self._cancel_policy()
+        self._cancel_dynamic_grasp()
         self._active_motion = None
         self._traj_playing = False
         self.mode = ControlMode.IDLE
@@ -678,6 +741,7 @@ class B601Controller:
         with self._lock:
             self._initial_sim_bus = None
             self._cancel_policy()
+            self._cancel_dynamic_grasp()
             j = self._joint_by_id(can_id)
             unconfirmed, unsafe = self._disable_targets([j], clear_fault)
             reset = not unconfirmed
@@ -1053,6 +1117,11 @@ class B601Controller:
             self._cycle_samples.clear()
             self._contact = None
             self._pbvs_grasped = False
+            self.gmo.reset()
+            self._gmo_tau_ext_nm.fill(0.0)
+            self._gmo_f_ext_n.fill(0.0)
+            self.compliant_imp.reset()
+            self._mass_cache_q = None
             # Reset pose-dependent caches and keep physical transports on NumPy.
             self._feedback_kin = _FeedbackKinematics(
                 (self._native_feedback or self.kin) if interface == "virtual" else self.kin
@@ -1131,7 +1200,9 @@ class B601Controller:
                 q6 = [j.q_actual for j in self.joints[:6]]
                 fk = self.kin.forward_kinematics(q6, self.joints[6].q_actual)
                 self.imp_target_xyz = list(fk.tcp_xyz)
+                self._imp_target_R = fk.tcp_transform[:3, :3].copy()
                 self._imp_null_q_ref = np.asarray(q6, dtype=np.float64)
+                self.compliant_imp.reset()
 
             self.mode = new_mode
             return {"ok": True, "mode": self.mode.value}
@@ -1292,19 +1363,23 @@ class B601Controller:
             self.waypoints.clear()
             return self._serialize_waypoints()
 
-    def play_trajectory(self, loop: bool = False) -> dict[str, Any]:
+    def _playback_points(self):
+        return self._transient_points if self._traj_playing and self._transient_points else self.waypoints
+
+    def play_trajectory(self, loop: bool = False, *, transient: list[Waypoint] | None = None) -> dict[str, Any]:
         with self._lock:
             if self.estop_active:
                 raise RuntimeError("急停状态已锁存，请先解除急停")
-            if not self.waypoints:
+            if not (self.waypoints if transient is None else transient):
                 raise ValueError("路点列表为空，请先记录至少 1 个路点")
             if self.mode == ControlMode.IDLE:
                 self.enable_all()
             self.mode = ControlMode.TRAJECTORY
+            self._transient_points = transient
             self._traj_playing = True
             self._traj_loop = bool(loop)
             self._traj_index = 0
-            wp = self.waypoints[0]
+            wp = self._playback_points()[0]
             self._active_motion = ActiveMotion(
                 q_start=[j.q_actual for j in self.joints],
                 q_end=list(wp.joints),
@@ -1327,9 +1402,10 @@ class B601Controller:
             "playing": self._traj_playing,
             "loop": self._traj_loop,
             "active_index": self._traj_index if self._traj_playing else -1,
+            "completed_chunk": self._completed_chunk,
             "items": [
                 {"id": w.id, "name": w.name, "joints": w.joints, "duration": w.duration}
-                for w in self.waypoints
+                for w in self._playback_points()
             ],
         }
 
@@ -1340,6 +1416,13 @@ class B601Controller:
         stiffness_n_m: list[float] | None = None,
         damping_ns_m: list[float] | None = None,
         target_xyz_m: list[float] | None = None,
+        *,
+        compliant_enabled: bool | None = None,
+        ori_stiffness_nm_rad: list[float] | None = None,
+        damping_ratio: float | None = None,
+        stiction_scale: float | None = None,
+        int_scale: float | None = None,
+        torque_limit_nm: float | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if stiffness_n_m is not None and len(stiffness_n_m) == 3:
@@ -1349,11 +1432,131 @@ class B601Controller:
             if target_xyz_m is not None and len(target_xyz_m) == 3:
                 z_clamped, _ = self.safety.clamp_cartesian_z(float(target_xyz_m[2]))
                 self.imp_target_xyz = [float(target_xyz_m[0]), float(target_xyz_m[1]), z_clamped]
+            if compliant_enabled is not None:
+                self.compliant_impedance_enabled = bool(compliant_enabled)
+                self.compliant_imp.reset()
+            ori_k = list(self.compliant_imp.cfg.stiffness_6[3:6])
+            if ori_stiffness_nm_rad is not None and len(ori_stiffness_nm_rad) == 3:
+                ori_k = [max(0.0, min(25.0, float(v))) for v in ori_stiffness_nm_rad]
+            self.compliant_imp.cfg.stiffness_6 = (
+                self.imp_stiffness_n_m[0],
+                self.imp_stiffness_n_m[1],
+                self.imp_stiffness_n_m[2],
+                ori_k[0],
+                ori_k[1],
+                ori_k[2],
+            )
+            if damping_ratio is not None:
+                self.compliant_imp.cfg.damping_ratio = max(0.2, min(1.8, float(damping_ratio)))
+            if stiction_scale is not None:
+                self.compliant_imp.cfg.stiction_scale = max(0.0, min(0.85, float(stiction_scale)))
+            if int_scale is not None:
+                self.compliant_imp.cfg.int_scale = max(0.0, min(1.2, float(int_scale)))
+            if torque_limit_nm is not None:
+                self.compliant_imp.cfg.torque_limit_nm = max(0.5, min(12.0, float(torque_limit_nm)))
             return {
                 "stiffness_n_m": list(self.imp_stiffness_n_m),
                 "damping_ns_m": list(self.imp_damping_ns_m),
                 "target_xyz_m": [round(v, 4) for v in self.imp_target_xyz],
+                "compliant_enabled": self.compliant_impedance_enabled,
+                "ori_stiffness_nm_rad": [round(v, 2) for v in self.compliant_imp.cfg.stiffness_6[3:6]],
+                "damping_ratio": round(self.compliant_imp.cfg.damping_ratio, 3),
+                "stiction_scale": round(self.compliant_imp.cfg.stiction_scale, 3),
+                "int_scale": round(self.compliant_imp.cfg.int_scale, 3),
+                "torque_limit_nm": round(self.compliant_imp.cfg.torque_limit_nm, 2),
             }
+
+    def set_dynamics_options(
+        self,
+        *,
+        friction_comp_enabled: bool | None = None,
+        use_passive_load_friction: bool | None = None,
+        fric_scale: float | None = None,
+        rs06_knee_enabled: bool | None = None,
+        rs06_knee_in_sim: bool | None = None,
+        gmo_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if friction_comp_enabled is not None:
+                self.dynamics.cfg.friction_comp_enabled = bool(friction_comp_enabled)
+            if use_passive_load_friction is not None:
+                self.dynamics.cfg.use_passive_load_friction = bool(use_passive_load_friction)
+            if fric_scale is not None:
+                s = max(0.0, min(1.0, float(fric_scale)))
+                self.dynamics.cfg.fric_scale = s
+                self.compliant_imp.cfg.fric_scale = s
+            if rs06_knee_enabled is not None:
+                self.dynamics.cfg.rs06_knee_enabled = bool(rs06_knee_enabled)
+            if rs06_knee_in_sim is not None:
+                self.dynamics.cfg.rs06_knee_in_sim = bool(rs06_knee_in_sim)
+            if gmo_enabled is not None:
+                self.gmo_enabled = bool(gmo_enabled)
+                if self.gmo_enabled:
+                    self.gmo.reset()
+            out = self.dynamics.status_dict()
+            out["gmo_enabled"] = self.gmo_enabled
+            self.logger.log_event("INFO", "dynamics_options_updated", out)
+            return out
+
+    def zero_gmo_bias(self) -> dict[str, Any]:
+        """Capture current stationary GMO residual as zero-force baseline."""
+        with self._lock:
+            self.gmo.zero_bias()
+            self._gmo_tau_ext_nm.fill(0.0)
+            self._gmo_f_ext_n.fill(0.0)
+            self._tcp_force_est_n = [0.0, 0.0, 0.0]
+            for j in self.joints[:6]:
+                j.tau_ext_nm = 0.0
+            return {
+                "ok": True,
+                "bias_zeroed": self.gmo.bias_zeroed,
+                "r_bias_nm": [round(float(v), 4) for v in self.gmo.r_bias],
+            }
+
+    def _link_mass_matrix(self, q6_act: list[float], grip_act: float) -> np.ndarray:
+        """Fast 6x6 URDF link mass matrix M_links(q) with small-motion pose caching."""
+        q_arr = np.asarray(q6_act, dtype=np.float64)
+        if (
+            self._mass_cache_q is not None
+            and abs(grip_act - self._mass_cache_grip) < 0.02
+            and float(np.max(np.abs(q_arr - self._mass_cache_q))) < 0.006
+        ):
+            return self._mass_cache_M
+        if self._multibody is not None:
+            mass_with_rotor, _ = self._multibody.terms(
+                q6_act, [0.0] * 6, max(0.0, min(1.0, float(grip_act))) * GRIPPER_FINGER_MAX_M, 0.0
+            )
+            M_links = np.asarray(mass_with_rotor, dtype=np.float64).copy()
+            M_links[np.diag_indices(6)] -= self._sim_rotor_inertia
+        else:
+            M_links = self.rnea.mass_matrix(q6_act, gripper_norm=grip_act)
+        self._mass_cache_M = M_links
+        self._mass_cache_q = q_arr
+        self._mass_cache_grip = float(grip_act)
+        return M_links
+
+    def _coriolis_transpose_dq(
+        self,
+        q6_act: list[float],
+        dq6: np.ndarray,
+        grip_act: float,
+        eps_s: float = 1e-5,
+    ) -> np.ndarray | None:
+        """Compute C(q, dq)^T @ dq = Mdot @ dq - C @ dq for high-speed GMO accuracy."""
+        if float(dq6 @ dq6) < 1e-4:
+            return None
+        if self._multibody is not None:
+            q = np.asarray(q6_act, dtype=np.float64)
+            delta = float(eps_s) * dq6
+            travel = max(0.0, min(1.0, float(grip_act))) * GRIPPER_FINGER_MAX_M
+            zeros = [0.0] * 6
+            # Rotor inertia cancels identically in (M_plus - M_minus) @ dq.
+            m_plus, _ = self._multibody.terms((q + delta).tolist(), zeros, travel, 0.0)
+            m_minus, _ = self._multibody.terms((q - delta).tolist(), zeros, travel, 0.0)
+            _, c_v = self._multibody.terms(q6_act, dq6.tolist(), travel, 0.0)
+            mdot_v = (np.asarray(m_plus, dtype=np.float64) - np.asarray(m_minus, dtype=np.float64)) @ dq6 / (2.0 * float(eps_s))
+            return mdot_v - np.asarray(c_v, dtype=np.float64)
+        return self.rnea.coriolis_transpose_dq(q6_act, dq6, gripper_norm=grip_act, eps_s=eps_s)
 
     def set_safety_guards(
         self,
@@ -1509,25 +1712,78 @@ class B601Controller:
             self._tcp_xyz = bundle.fk.tcp_xyz
             self._tcp_rpy = bundle.fk.tcp_rpy
             self._manipulability = bundle.manipulability
-            for i in range(6):
-                self.joints[i].tau_g = bundle.gravity_torques[i]
-            self.joints[6].tau_g = 0.0
 
             Jv = bundle.jacobian[:3, :]
             dq6, v_tcp = self._feedback_kin.velocities(tuple(j.dq_actual for j in self.joints[:6]))
+            # Model C2 RS-06 high-torque knee (> 7.5 Nm on physical hardware) + TCP payload gravity
+            tau_g_comp = self.dynamics.compensated_gravity_torques(
+                bundle.gravity_torques,
+                Jv,
+                is_virtual=self.bus.is_virtual,
+            )
+            for i in range(6):
+                self.joints[i].tau_g = tau_g_comp[i]
+            self.joints[6].tau_g = 0.0
 
             kinematics = clock()
-            # 1b. External torque residual observer & TCP contact force estimate
-            tau_ext_vec = self._residual_nm
-            for i in range(6):
-                j = self.joints[i]
-                raw_ext = j.tau_actual - j.tau_g
-                j.tau_ext_nm = 0.78 * j.tau_ext_nm + 0.22 * raw_ext
-                tau_ext_vec[i] = j.tau_ext_nm
-            try:
-                self._tcp_force_est_n = self._feedback_kin.estimate_force_n(tau_ext_vec)
-            except Exception:
-                self._tcp_force_est_n = [0.0, 0.0, 0.0]
+            # 1b. Denoised Generalized Momentum Observer (14-bit encoder dirty-derivative LPF)
+            M_links = self._link_mass_matrix(q6_act, grip_act) if (
+                self.gmo_enabled or (self.mode == ControlMode.IMPEDANCE and self.compliant_impedance_enabled)
+            ) else None
+            if self.gmo_enabled and M_links is not None:
+                tau_act_6 = np.array([j.tau_actual for j in self.joints[:6]], dtype=np.float64)
+                tau_g_6 = np.asarray(tau_g_comp, dtype=np.float64)
+                if self.bus.is_virtual:
+                    # Virtual bus velocity has zero encoder quantization noise; using exact dq6
+                    # avoids 8 Hz LPF phase-lag residuals across the large simulated rotor inertia.
+                    dq_gmo = dq6
+                    self.gmo.dq_est = dq6.copy()
+                    tau_f_obs = 0.08 * np.tanh(dq_gmo * 12.0) + self._sim_viscous * dq_gmo
+                    arm_obs = self._sim_rotor_inertia
+                    M_obs = M_links if getattr(self.bus, "multibody", None) is not None else np.zeros((6, 6), dtype=np.float64)
+                    ct_dq_obs = (
+                        self._coriolis_transpose_dq(q6_act, dq_gmo, grip_act)
+                        if getattr(self.bus, "multibody", None) is not None
+                        else None
+                    )
+                else:
+                    # Physical RobStride hardware: 14-bit encoder dirty-derivative 8 Hz LPF
+                    dq_gmo = self.gmo.estimate_velocity(dt, q6_act, dq_fallback=dq6)
+                    tau_f_obs = self.dynamics.model_friction_torques(dq_gmo, tau_g_6)
+                    arm_obs = np.asarray(self.dynamics.cfg.armature_kg_m2, dtype=np.float64)
+                    M_obs = M_links
+                    ct_dq_obs = self._coriolis_transpose_dq(q6_act, dq_gmo, grip_act)
+                try:
+                    tau_ext_gmo, f_ext_gmo = self.gmo.update(
+                        dt,
+                        M_obs,
+                        bundle.jacobian,
+                        q6_act,
+                        tau_act_6,
+                        tau_g_6,
+                        tau_f_obs,
+                        coriolis_T_dq=ct_dq_obs,
+                        dq_override=dq_gmo,
+                        armature_override=arm_obs,
+                    )
+                    self._gmo_tau_ext_nm = tau_ext_gmo
+                    self._gmo_f_ext_n = f_ext_gmo
+                    for i in range(6):
+                        self.joints[i].tau_ext_nm = float(tau_ext_gmo[i])
+                    self._tcp_force_est_n = [float(f_ext_gmo[0]), float(f_ext_gmo[1]), float(f_ext_gmo[2])]
+                except Exception:
+                    self._tcp_force_est_n = [0.0, 0.0, 0.0]
+            else:
+                tau_ext_vec = self._residual_nm
+                for i in range(6):
+                    j = self.joints[i]
+                    raw_ext = j.tau_actual - j.tau_g
+                    j.tau_ext_nm = 0.78 * j.tau_ext_nm + 0.22 * raw_ext
+                    tau_ext_vec[i] = j.tau_ext_nm
+                try:
+                    self._tcp_force_est_n = self._feedback_kin.estimate_force_n(tau_ext_vec)
+                except Exception:
+                    self._tcp_force_est_n = [0.0, 0.0, 0.0]
 
             # 1c. Apply active virtual TCP wrench onto virtual motors (if in simulation)
             if isinstance(self.bus, VirtualRobstrideBus):
@@ -1552,31 +1808,56 @@ class B601Controller:
                 tau_z_wall = _ZERO_TORQUES
             self.collision.check_self_collision(bundle.fk.joint_origins, self._tcp_xyz)
 
-            # 1d-2. Friction feedforward & TCP payload gravity compensation
-            tau_fric_6 = (
-                self.dynamics.friction_torques(dq6)
-                if self.mode == ControlMode.GRAVITY_COMP else _ZERO_TORQUES
-            )
-            tau_payload_6 = self.dynamics.payload_gravity_torques(Jv)
-            for i in range(6):
-                self.joints[i].tau_g = bundle.gravity_torques[i] + tau_payload_6[i]
+            # 1d-2. Passive load-dependent friction feedforward (Model C2 + payload already in tau_g)
+            dq_ctrl = self.gmo.dq_est if (self.gmo_enabled and not self.bus.is_virtual) else dq6
+            kd_gc_vec: np.ndarray | None = None
+            if self.mode == ControlMode.GRAVITY_COMP:
+                if self.dynamics.cfg.use_passive_load_friction:
+                    kd_gc_vec = self.dynamics.gravity_comp_kd_base()
+                    tau_fric_6 = self.dynamics.friction_torques(dq_ctrl, tau_g_comp, kd_base=kd_gc_vec)
+                else:
+                    tau_fric_6 = self.dynamics.friction_torques(dq6)
+            else:
+                tau_fric_6 = _ZERO_TORQUES
 
             # 1e. Precompute Cartesian impedance torques if in IMPEDANCE mode
             tau_imp_6 = _ZERO_TORQUES
+            kd_imp_vec: np.ndarray | None = None
             if self.mode == ControlMode.IMPEDANCE:
                 p_err = np.asarray(self.imp_target_xyz, dtype=np.float64) - np.asarray(self._tcp_xyz, dtype=np.float64)
-                k_vec = np.asarray(self.imp_stiffness_n_m, dtype=np.float64)
-                d_vec = np.asarray(self.imp_damping_ns_m, dtype=np.float64)
-                f_task = k_vec * p_err - d_vec * v_tcp
-                f_task[2] += f_z_wall
-                tau_task = Jv.T @ f_task
+                if self.compliant_impedance_enabled and M_links is not None:
+                    o_err = rotation_error_vector(bundle.fk.tcp_transform[:3, :3], self._imp_target_R)
+                    e6 = np.concatenate([p_err, o_err])
+                    q6_arr = np.asarray(q6_act, dtype=np.float64)
+                    f_ext_norm = float(np.linalg.norm(self._gmo_f_ext_n[:3]))
+                    tau_imp_arr = self.compliant_imp.step(
+                        dt=dt,
+                        err_6=e6,
+                        q=q6_arr,
+                        q_ref=self._imp_null_q_ref,
+                        dq_filt=dq_ctrl,
+                        M_links=M_links,
+                        J_6x6=bundle.jacobian,
+                        tau_g=tau_g_comp,
+                        f_ext_norm_n=f_ext_norm,
+                    )
+                    if f_z_wall != 0.0:
+                        tau_imp_arr = tau_imp_arr + Jv[2, :] * f_z_wall
+                    tau_imp_6 = tau_imp_arr
+                    kd_imp_vec = active_kd_base(self.compliant_imp.cfg.fric_scale)
+                else:
+                    k_vec = np.asarray(self.imp_stiffness_n_m, dtype=np.float64)
+                    d_vec = np.asarray(self.imp_damping_ns_m, dtype=np.float64)
+                    f_task = k_vec * p_err - d_vec * v_tcp
+                    f_task[2] += f_z_wall
+                    tau_task = Jv.T @ f_task
 
-                # Null-space posture damping keeps wrist calm without disturbing TCP spring force
-                q6_arr = np.asarray(q6_act, dtype=np.float64)
-                Jv_pinv = Jv.T @ np.linalg.inv(Jv @ Jv.T + 0.01 * _EYE3)
-                null_proj = _EYE6 - Jv.T @ Jv_pinv.T
-                tau_null = null_proj @ (1.6 * (self._imp_null_q_ref - q6_arr) - 0.45 * dq6)
-                tau_imp_6 = tau_task + tau_null
+                    # Null-space posture damping keeps wrist calm without disturbing TCP spring force
+                    q6_arr = np.asarray(q6_act, dtype=np.float64)
+                    Jv_pinv = Jv.T @ np.linalg.inv(Jv @ Jv.T + 0.01 * _EYE3)
+                    null_proj = _EYE6 - Jv.T @ Jv_pinv.T
+                    tau_null = null_proj @ (1.6 * (self._imp_null_q_ref - q6_arr) - 0.45 * dq6)
+                    tau_imp_6 = tau_task + tau_null
 
             dynamics = clock()
             # 2. Advance active quintic motion / trajectory playback
@@ -1593,11 +1874,12 @@ class B601Controller:
                         self.joints[i].q_des = m.q_end[i]
                         self.joints[i].dq_des = 0.0
                     self._active_motion = None
-                    if self._traj_playing and self.waypoints:
+                    if self._traj_playing and self._playback_points():
+                        points = self._playback_points()
                         next_idx = self._traj_index + 1
-                        if next_idx < len(self.waypoints):
+                        if next_idx < len(points):
                             self._traj_index = next_idx
-                            wp = self.waypoints[next_idx]
+                            wp = points[next_idx]
                             self._active_motion = ActiveMotion(
                                 q_start=[j.q_actual for j in self.joints],
                                 q_end=list(wp.joints),
@@ -1606,7 +1888,7 @@ class B601Controller:
                             )
                         elif self._traj_loop:
                             self._traj_index = 0
-                            wp = self.waypoints[0]
+                            wp = points[0]
                             self._active_motion = ActiveMotion(
                                 q_start=[j.q_actual for j in self.joints],
                                 q_end=list(wp.joints),
@@ -1614,6 +1896,8 @@ class B601Controller:
                                 duration=wp.duration,
                             )
                         else:
+                            if self._transient_points:
+                                self._completed_chunk = points[0].id.split("-")[0]
                             self._traj_playing = False
                             self.mode = ControlMode.MIT_JOINT
 
@@ -1632,7 +1916,7 @@ class B601Controller:
                     g_scale = g_scales[idx] if idx < 6 else 1.0
                     if self.mode == ControlMode.GRAVITY_COMP and not j.is_gripper:
                         kp_raw = 0.0
-                        kd_raw = j.kd * self.gravity_comp_damping_scale
+                        kd_raw = float(kd_gc_vec[idx]) if kd_gc_vec is not None else (j.kd * self.gravity_comp_damping_scale)
                         tau_raw = (
                             self.gravity_gain * g_scale * j.tau_g
                             + tau_fric_6[idx]
@@ -1645,7 +1929,7 @@ class B601Controller:
                         j.q_cmd_filtered = j.q_actual
                     elif self.mode == ControlMode.IMPEDANCE and not j.is_gripper:
                         kp_raw = 0.0
-                        kd_raw = 0.15
+                        kd_raw = float(kd_imp_vec[idx]) if (kd_imp_vec is not None and not self.bus.is_virtual) else 0.15
                         tau_raw = float(tau_imp_6[idx]) + self.gravity_gain * g_scale * j.tau_g + j.tau_ff_user
                         q_target_raw = j.q_actual
                         dq_target_raw = 0.0
@@ -1799,7 +2083,7 @@ class B601Controller:
                     self._pbvs_grasped = self._contact.grasped
 
             physics = clock()
-            warns = self.safety.refresh_warnings([(j.can_id, j.temperature) for j in self.joints])
+            warns = self.safety.refresh_warnings()
             warns_key = tuple(warns)
             if warns_key and warns_key != self._last_warnings_key:
                 self.logger.log_event("WARNING", "thermal_warning", {"warnings": warns})
@@ -1888,6 +2172,26 @@ class B601Controller:
                     else:
                         self._policy_tick.set()
 
+            if (
+                self._dynamic_sim_enabled
+                and not self._pbvs_grasped
+                and self._dynamic_grasp.phase in ("IDLE", "SEARCH", "TRACK_INTERCEPT", "DESCEND", "GRASP")
+            ):
+                self._step_dynamic_sim_target(now)
+
+            if (
+                self._dynamic_grasp_active
+                and is_active
+                and not self.estop_active
+                and self.mode == ControlMode.MIT_JOINT
+            ):
+                self._dynamic_grasp_divider += 50
+                if self._dynamic_grasp_divider >= CONTROL_LOOP_HZ:
+                    self._dynamic_grasp_divider -= CONTROL_LOOP_HZ
+                    self._step_dynamic_grasp(now)
+            elif self._dynamic_grasp_active and self.mode != ControlMode.MIT_JOINT:
+                self._cancel_dynamic_grasp()
+
             self._cycle_samples.append((
                 started, locked, kinematics, observer, dynamics, trajectory,
                 t_can0, exchanged, decoded, physics, recorded, interlocks, clock(),
@@ -1934,10 +2238,19 @@ class B601Controller:
                     "can_rtt_max_ms": round(max(self._can_rtt_ms, default=0.0), 3),
                 },
                 "safety": self.safety.status_dict(),
-                "dynamics": self.dynamics.status_dict(),
+                "dynamics": {**self.dynamics.status_dict(), "gmo_enabled": self.gmo_enabled},
+                "gmo": {
+                    "enabled": self.gmo_enabled,
+                    "bias_zeroed": self.gmo.bias_zeroed,
+                    "tau_ext_nm": [round(float(v), 3) for v in self._gmo_tau_ext_nm],
+                    "f_ext_n": [round(float(v), 3) for v in self._gmo_f_ext_n],
+                    "f_ext_norm_n": round(float(np.linalg.norm(self._gmo_f_ext_n[:3])), 3),
+                    "dq_filt": [round(float(v), 4) for v in self.gmo.dq_est],
+                },
                 "collision": self.collision.status_dict(),
                 "frontier": self.get_frontier_status(),
                 "pbvs": self._get_pbvs_telemetry(),
+                "dynamic_grasp": self.get_dynamic_grasp_status(),
                 "policy": self.get_policy_status(),
                 "blackbox": self.logger.status_dict(),
                 "bus": self.bus.stats(),
@@ -1954,6 +2267,12 @@ class B601Controller:
                     "damping_ns_m": [round(v, 1) for v in self.imp_damping_ns_m],
                     "target_xyz": [round(v, 4) for v in self.imp_target_xyz],
                     "tcp_force_est_n": [round(v, 2) for v in self._tcp_force_est_n],
+                    "compliant_enabled": self.compliant_impedance_enabled,
+                    "damping_ratio": round(self.compliant_imp.cfg.damping_ratio, 3),
+                    "directional_damping": [round(float(v), 2) for v in self.compliant_imp.last_d_cart],
+                    "tau_int_nm": [round(float(v), 4) for v in self.compliant_imp.tau_int],
+                    "stiction_scale": round(self.compliant_imp.cfg.stiction_scale, 3),
+                    "int_scale": round(self.compliant_imp.cfg.int_scale, 3),
                 },
                 "tcp": {
                     "xyz": [round(v, 4) for v in self._tcp_xyz],
@@ -2117,8 +2436,8 @@ class B601Controller:
     def _get_pbvs_telemetry(self) -> dict[str, Any]:
         self._update_pbvs_grasp()
         phase = "IDLE"
-        if self._traj_playing and 0 <= self._traj_index < len(self.waypoints):
-            phase = self.waypoints[self._traj_index].name
+        if self._traj_playing and 0 <= self._traj_index < len(self._playback_points()):
+            phase = self._playback_points()[self._traj_index].name
         elif self._pbvs_grasped:
             phase = "HOLDING"
         self._pbvs_phase = phase
@@ -2162,6 +2481,8 @@ class B601Controller:
         self,
         object_xyz_m: list[float] | None = None,
         place_xyz_m: list[float] | None = None,
+        *,
+        hold_after_lift: bool = False,
     ) -> dict[str, Any]:
         if self.estop_active:
             raise RuntimeError("急停状态下禁止执行 PBVS 视觉抓取，请先解除急停。")
@@ -2185,7 +2506,12 @@ class B601Controller:
             contact=scene is not None,
             standoff_z_m=0.047 if scene is not None else 0.085,
         )
+        if hold_after_lift:
+            lift = next(i for i, stage in enumerate(stages) if stage.name == "LIFT_OBJECT")
+            stages = stages[:lift + 1]
         with self._lock:
+            if hold_after_lift and (not self.bus.is_virtual or self._pbvs_grasped):
+                raise RuntimeError("仅支持在仿真中夹取未抓持的方块")
             if scene is not None and (self._traj_playing or not scene.on_table
                                       or plc != self._pbvs_place_xyz_m
                                       or math.dist(obj, self._pbvs_object_xyz_m) > 0.001):
@@ -2212,6 +2538,279 @@ class B601Controller:
             "stages": serialize_pbvs_plan(stages),
             "pbvs": self._get_pbvs_telemetry(),
         }
+
+    # ── Dynamic Grasping (Moving-Target Tracking & Intercept) ─────────────────
+
+    def _step_dynamic_sim_target(self, now_s: float) -> None:
+        """Advance a simulated moving object in virtual CAN for dynamic grasp testing."""
+        if type(self.bus) is not VirtualRobstrideBus:
+            self._dynamic_sim_enabled = False
+            return
+        t = max(0.0, now_s - self._dynamic_sim_t0_s)
+        ox, oy, oz = self._dynamic_sim_origin_m
+        if self._dynamic_sim_mode == "oscillate":
+            w = 2.0 * math.pi * self._dynamic_sim_freq_hz
+            y = oy + self._dynamic_sim_amp_m * math.sin(w * t)
+            vy = self._dynamic_sim_amp_m * w * math.cos(w * t)
+            pos = [ox, max(-0.30, min(0.30, y)), oz]
+            vel = [0.0, vy, 0.0]
+        elif self._dynamic_sim_mode == "random":
+            import random as _random
+            dt = max(0.0, min(0.04, now_s - self._dynamic_sim_last_step_s))
+            self._dynamic_sim_last_step_s = now_s
+            if now_s >= self._dynamic_sim_next_switch_s:
+                ang = _random.uniform(0.0, 2.0 * math.pi)
+                spd = _random.uniform(0.03, self._dynamic_sim_speed_limit)
+                self._dynamic_sim_vel_m_s = [spd * math.cos(ang), spd * math.sin(ang), 0.0]
+                self._dynamic_sim_next_switch_s = now_s + 0.35
+            px = self._dynamic_sim_pos_m[0] + self._dynamic_sim_vel_m_s[0] * dt
+            py = self._dynamic_sim_pos_m[1] + self._dynamic_sim_vel_m_s[1] * dt
+            pz = self._dynamic_sim_pos_m[2]
+            if px < 0.22 or px > 0.42:
+                self._dynamic_sim_vel_m_s[0] = -self._dynamic_sim_vel_m_s[0]
+                px = max(0.22, min(0.42, px))
+            if py < -0.20 or py > 0.16:
+                self._dynamic_sim_vel_m_s[1] = -self._dynamic_sim_vel_m_s[1]
+                py = max(-0.20, min(0.16, py))
+            self._dynamic_sim_pos_m = [px, py, pz]
+            pos = list(self._dynamic_sim_pos_m)
+            vel = list(self._dynamic_sim_vel_m_s)
+        else:
+            vx, vy, vz = self._dynamic_sim_vel_m_s
+            pos = [
+                max(0.16, min(0.46, ox + vx * t)),
+                max(-0.30, min(0.30, oy + vy * t)),
+                max(0.055, min(0.35, oz + vz * t)),
+            ]
+            # Stop velocity if hitting workspace boundary so intercept stays physical
+            eff_vx = 0.0 if (pos[0] <= 0.16 or pos[0] >= 0.46) else vx
+            eff_vy = 0.0 if (pos[1] <= -0.30 or pos[1] >= 0.30) else vy
+            eff_vz = 0.0 if (pos[2] <= 0.055 or pos[2] >= 0.35) else vz
+            vel = [eff_vx, eff_vy, eff_vz]
+
+        self._pbvs_object_xyz_m = pos
+        if self._dynamic_grasp_active:
+            self._dynamic_grasp.observe_target(
+                xyz_m=pos,
+                velocity_m_s=vel,
+                timestamp_s=now_s,
+                track_id=1,
+                source="sim",
+            )
+
+    def _step_dynamic_grasp(self, now_s: float) -> None:
+        q_cur = [j.q_actual for j in self.joints[:6]]
+        self._update_pbvs_grasp()
+        if self._contact is not None:
+            # Feed live MuJoCo cube position into dynamic grasp estimator (when not yet holding)
+            self._dynamic_grasp.observe_target(
+                xyz_m=self._contact.data.qpos[:3].tolist(),
+                velocity_m_s=self._contact.data.qvel[:3].tolist(),
+                timestamp_s=now_s,
+                track_id=1,
+                source="mujoco_contact",
+            )
+        res = self._dynamic_grasp.step(
+            q_cur_6=q_cur,
+            tcp_xyz_m=self._tcp_xyz,
+            grasped=self._pbvs_grasped,
+            now_s=now_s,
+        )
+        if res.target_joints_7 is not None:
+            # Smoothly slew q_des per 50 Hz tick so contact approach avoids collision-reflex spikes
+            max_arm_step = 0.020 if self._contact is not None else 0.08
+            max_grip_step = 0.04 if self._contact is not None else 0.12
+            for idx, (j, val) in enumerate(zip(self.joints, res.target_joints_7)):
+                lo, hi = self.safety.soft_limits(j.spec)
+                target = max(lo, min(hi, float(val)))
+                step_lim = max_grip_step if idx == 6 else max_arm_step
+                delta = target - j.q_des
+                if abs(delta) > step_lim:
+                    target = j.q_des + math.copysign(step_lim, delta)
+                j.q_des = target
+                j.dq_des = 0.0
+        if res.done:
+            self._dynamic_grasp_active = False
+            self._dynamic_sim_enabled = False
+            self._bumpless_sync()
+            self.logger.log_event(
+                "INFO" if res.phase == "DONE" else "WARN",
+                "dynamic_grasp_finished",
+                {"phase": res.phase, "reason": res.abort_reason},
+            )
+
+    def _cancel_dynamic_grasp(self) -> None:
+        if self._dynamic_grasp_active or self._dynamic_sim_enabled:
+            self._dynamic_grasp_active = False
+            self._dynamic_sim_enabled = False
+            if self._dynamic_grasp.phase not in ("DONE", "ABORT", "IDLE"):
+                self._dynamic_grasp.phase = "IDLE"
+            if self.mode == ControlMode.MIT_JOINT and self._active_motion is None:
+                self._bumpless_sync()
+
+    def get_dynamic_grasp_status(self) -> dict[str, Any]:
+        with self._lock:
+            out = self._dynamic_grasp.status(active=self._dynamic_grasp_active)
+            out["sim_enabled"] = self._dynamic_sim_enabled
+            out["sim_mode"] = self._dynamic_sim_mode
+            out["sim_vel_m_s"] = [round(v, 4) for v in self._dynamic_sim_vel_m_s]
+            return out
+
+    def update_dynamic_target(
+        self,
+        xyz_m: list[float],
+        velocity_m_s: list[float] | None = None,
+        timestamp_s: float | None = None,
+        track_id: int | None = None,
+        source: str = "external",
+    ) -> dict[str, Any]:
+        with self._lock:
+            est = self._dynamic_grasp.observe_target(
+                xyz_m=xyz_m,
+                velocity_m_s=velocity_m_s,
+                timestamp_s=timestamp_s,
+                track_id=track_id,
+                source=source,
+            )
+            self._pbvs_object_xyz_m = [
+                max(0.16, min(0.46, est.xyz_m[0])),
+                max(-0.32, min(0.32, est.xyz_m[1])),
+                max(0.055, min(0.35, est.xyz_m[2])),
+            ]
+            return self.get_dynamic_grasp_status()
+
+    def update_dynamic_target_from_d415(
+        self,
+        objects: list[dict[str, Any]],
+        base_from_camera_m: list[list[float]],
+        timestamp_s: float | None = None,
+        preferred_track_id: int | None = None,
+        preferred_name: str | None = None,
+    ) -> dict[str, Any]:
+        selected = select_d415_track(
+            objects=objects,
+            base_from_camera_m=base_from_camera_m,
+            preferred_track_id=preferred_track_id,
+            preferred_name=preferred_name,
+            z_floor_min_m=max(0.045, self.safety.table_z_min_m),
+        )
+        if selected is None:
+            status = self.get_dynamic_grasp_status()
+            status["d415_matched"] = False
+            return status
+        status = self.update_dynamic_target(
+            xyz_m=selected["xyz_m"],
+            velocity_m_s=selected["velocity_m_s"],
+            timestamp_s=timestamp_s,
+            track_id=selected["track_id"],
+            source="d415",
+        )
+        status["d415_matched"] = True
+        status["d415_name"] = selected.get("name")
+        return status
+
+    def configure_dynamic_target_sim(
+        self,
+        enabled: bool,
+        mode: str = "linear",
+        velocity_m_s: list[float] | None = None,
+        origin_xyz_m: list[float] | None = None,
+        amp_m: float = 0.08,
+        freq_hz: float = 0.35,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if type(self.bus) is not VirtualRobstrideBus:
+                raise RuntimeError("模拟移动目标仅支持虚拟 CAN")
+            self._dynamic_sim_enabled = bool(enabled)
+            self._dynamic_sim_mode = mode if mode in ("linear", "oscillate", "random") else "linear"
+            if velocity_m_s is not None and len(velocity_m_s) == 3:
+                self._dynamic_sim_vel_m_s = [float(v) for v in velocity_m_s]
+            if origin_xyz_m is not None and len(origin_xyz_m) == 3:
+                self._dynamic_sim_origin_m = [
+                    max(0.16, min(0.46, float(origin_xyz_m[0]))),
+                    max(-0.30, min(0.30, float(origin_xyz_m[1]))),
+                    max(0.055, min(0.35, float(origin_xyz_m[2]))),
+                ]
+            self._dynamic_sim_amp_m = max(0.01, min(0.18, float(amp_m)))
+            self._dynamic_sim_freq_hz = max(0.05, min(1.0, float(freq_hz)))
+            now_s = time.monotonic()
+            self._dynamic_sim_t0_s = now_s
+            self._dynamic_sim_last_step_s = now_s
+            self._dynamic_sim_next_switch_s = now_s + 0.35
+            self._dynamic_sim_pos_m = list(self._dynamic_sim_origin_m)
+            if self._dynamic_sim_enabled:
+                self._pbvs_object_xyz_m = list(self._dynamic_sim_origin_m)
+            return self.get_dynamic_grasp_status()
+
+    def start_dynamic_grasp(
+        self,
+        place_xyz_m: list[float] | None = None,
+        object_xyz_m: list[float] | None = None,
+        velocity_m_s: list[float] | None = None,
+        sim_mode: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self.estop_active:
+                raise RuntimeError("急停状态下禁止启动动态抓取，请先解除急停。")
+            if self._policy_active:
+                raise RuntimeError("请先停止当前策略后再启动动态抓取。")
+            if self.mode == ControlMode.IDLE:
+                if type(self.bus) is not VirtualRobstrideBus:
+                    raise RuntimeError("真机 CAN 未使能，请先手动使能并切换到 MIT 模式。")
+                raise RuntimeError("请先使能并切换到 MIT_JOINT 模式。")
+            self._traj_playing = False
+            self._active_motion = None
+            self._pbvs_grasped = False
+            now_s = time.monotonic()
+            self._bumpless_sync()
+            if self.mode != ControlMode.MIT_JOINT:
+                self.mode = ControlMode.MIT_JOINT
+            self._dynamic_grasp.cfg = DynamicGraspConfig(
+                z_floor_min_m=max(0.045, self.safety.table_z_min_m),
+                contact=self._contact is not None,
+            )
+            self._dynamic_grasp.reset(
+                place_xyz_m=place_xyz_m or self._pbvs_place_xyz_m,
+                now_s=now_s,
+            )
+            if place_xyz_m is not None and len(place_xyz_m) == 3:
+                self._pbvs_place_xyz_m = list(self._dynamic_grasp.place_xyz_m)
+            if object_xyz_m is not None and len(object_xyz_m) == 3:
+                vel = velocity_m_s if (velocity_m_s is not None and len(velocity_m_s) == 3) else [0.0, 0.0, 0.0]
+                self._dynamic_grasp.observe_target(
+                    xyz_m=object_xyz_m,
+                    velocity_m_s=vel,
+                    timestamp_s=now_s,
+                    track_id=1,
+                    source="manual",
+                )
+                self._pbvs_object_xyz_m = list(self._dynamic_grasp.estimator.estimate.xyz_m)
+                if sim_mode in ("linear", "oscillate", "random") and type(self.bus) is VirtualRobstrideBus:
+                    self._dynamic_sim_enabled = True
+                    self._dynamic_sim_mode = sim_mode
+                    self._dynamic_sim_origin_m = list(self._dynamic_grasp.estimator.estimate.xyz_m)
+                    self._dynamic_sim_pos_m = list(self._dynamic_sim_origin_m)
+                    self._dynamic_sim_vel_m_s = [float(v) for v in vel]
+                    self._dynamic_sim_t0_s = now_s
+                    self._dynamic_sim_last_step_s = now_s
+                    self._dynamic_sim_next_switch_s = now_s + 0.35
+            self._dynamic_grasp_divider = 0
+            self._dynamic_grasp_active = True
+            self.logger.log_event(
+                "INFO",
+                "dynamic_grasp_started",
+                {
+                    "place_xyz_m": self._pbvs_place_xyz_m,
+                    "object_xyz_m": self._pbvs_object_xyz_m,
+                    "sim_mode": sim_mode,
+                },
+            )
+            return self.get_dynamic_grasp_status()
+
+    def stop_dynamic_grasp(self) -> dict[str, Any]:
+        with self._lock:
+            self._cancel_dynamic_grasp()
+            return self.get_dynamic_grasp_status()
 
     def replay_latest_lerobot_episode(self) -> dict[str, Any]:
         files = sorted(self.lerobot.episodes_dir.glob("episode_*.jsonl"))
@@ -2266,6 +2865,13 @@ class B601Controller:
             with self._lock:
                 self.joints[6].q_des = float(intent["value"])
             result["executed"] = True
+        elif skill == "dynamic_grasp":
+            result["dynamic_grasp"] = self.start_dynamic_grasp(
+                place_xyz_m=intent["place_xyz_m"],
+                object_xyz_m=self._pbvs_object_xyz_m,
+                velocity_m_s=[0.0, 0.0, 0.0],
+            )
+            result["executed"] = True
         elif skill == "pbvs_pick_place":
             result["pbvs"] = self.execute_pbvs_pick_place(place_xyz_m=intent["place_xyz_m"])
             result["executed"] = True
@@ -2277,12 +2883,43 @@ class B601Controller:
 
     # ── 100 Hz Closed-Loop Embodied Policy Runner ──────────────────────────────
 
+    def _find_neural_checkpoint(self, mode: str) -> Path | None:
+        names = (
+            ("act_v2_contact.pt", "act_v2_dagger.pt", "act_v2_policy.pt")
+            if mode == "act_v2"
+            else ("diffusion_contact.pt",)
+        )
+        search_dirs: list[Path] = [self.logger.logs_dir]
+        if LOGS_DIR not in search_dirs:
+            search_dirs.append(LOGS_DIR)
+        for d in search_dirs:
+            for name in names:
+                cand = d / name
+                if cand.exists():
+                    return cand
+        return None
+
     def get_policy_status(self) -> dict[str, Any]:
         with self._lock:
+            act_ready = self._act_v2 is not None or self._find_neural_checkpoint("act_v2") is not None
+            diff_ready = self._diffusion is not None or self._find_neural_checkpoint("diffusion") is not None
+            modes = ["rust"]
+            if self._rff is not None:
+                modes.append("rff")
+            if act_ready:
+                modes.append("act_v2")
+            if diff_ready:
+                modes.append("diffusion")
+            if self._harness is not None:
+                modes.append("harness")
             return {
                 "active": self._policy_active,
-                "mode": "rff" if self._policy is self._rff else "rust",
+                "mode": self._policy_mode,
                 "rff_ready": self._rff is not None,
+                "act_v2_ready": act_ready,
+                "diffusion_ready": diff_ready,
+                "harness_spec": self._harness.spec if self._policy_mode == "harness" and self._harness is not None else None,
+                "available_modes": modes,
                 "training": self._training,
                 "available": type(self.bus) is VirtualRobstrideBus,
                 "name": self._policy.name,
@@ -2307,19 +2944,76 @@ class B601Controller:
                 "last_train": self._last_train_metrics,
             }
 
-    def set_policy_mode(self, mode: str) -> dict[str, Any]:
+    def set_policy_mode(self, mode: str, checkpoint_path: str | Path | None = None) -> dict[str, Any]:
+        if mode not in ("rust", "rff", "act_v2", "diffusion"):
+            raise ValueError("未知策略")
+        loaded_neural: Any | None = None
+        if mode in ("act_v2", "diffusion"):
+            ckpt = Path(checkpoint_path) if checkpoint_path else self._find_neural_checkpoint(mode)
+            if ckpt is None or not ckpt.exists():
+                raise RuntimeError(f"未找到 {mode} 策略权重文件")
+            if mode == "act_v2":
+                from .fast_inference import FastNumpyActV2
+                loaded_neural = FastNumpyActV2(ckpt)
+            else:
+                from .fast_inference import FastNumpyDiffusion
+                loaded_neural = FastNumpyDiffusion(ckpt, ddim_steps=3)
+
         with self._lock:
             if self._policy_active or self._training:
                 raise RuntimeError("请先停止策略或等待训练结束")
-            if mode not in ("rust", "rff"):
-                raise ValueError("未知策略")
-            selected = self._rff if mode == "rff" else self._expert
-            if selected is None:
-                raise RuntimeError("请先训练 RFF 策略")
+            if mode == "rust":
+                selected: Any = self._expert
+            elif mode == "rff":
+                if self._rff is None:
+                    raise RuntimeError("请先训练 RFF 策略")
+                selected = self._rff
+            elif mode == "act_v2":
+                self._act_v2 = loaded_neural
+                selected = loaded_neural
+            else:
+                self._diffusion = loaded_neural
+                selected = loaded_neural
             self._policy = selected
+            self._policy_mode = mode
             self._clear_policy_metrics()
             self._policy_phase = "IDLE"
             return self.get_policy_status()
+
+    def load_policy_harness(
+        self,
+        spec: Any,
+        *,
+        action_space: str = "joint_abs",
+        max_step_rad: float = 0.35,
+        timeout_ms: float = 0.0,
+        grip_invert: bool = False,
+    ) -> dict[str, Any]:
+        """Hot-plug ANY model (callable, .pt/.onnx/.json, http://, lerobot:, mod:obj) into the loop."""
+        from .policy_harness import HarnessConfig, load_policy
+
+        cfg = HarnessConfig(
+            action_space=action_space,
+            max_step_rad=max_step_rad,
+            timeout_ms=timeout_ms,
+            grip_invert=grip_invert,
+        )
+        harness = load_policy(spec, kin=self.kin, config=cfg)
+        with self._lock:
+            if self._policy_active or self._training:
+                raise RuntimeError("请先停止策略或等待训练结束")
+            self._harness = harness
+            self._policy = harness
+            self._policy_mode = "harness"
+            self._clear_policy_metrics()
+            self._policy_phase = "IDLE"
+            status = self.get_policy_status()
+        self.logger.log_event(
+            "INFO",
+            "policy_harness_loaded",
+            {"spec": harness.spec, "backend": harness.backend, "action_space": action_space},
+        )
+        return status
 
     def train_embodied_policy(self) -> dict[str, Any]:
         with self._lock:
@@ -2333,6 +3027,7 @@ class B601Controller:
             with self._lock:
                 self._rff = policy
                 self._policy = policy
+                self._policy_mode = "rff"
                 self._clear_policy_metrics()
                 self._policy_phase = "IDLE"
                 self._last_train_metrics = metrics
@@ -2439,7 +3134,9 @@ class B601Controller:
                        "observation.tcp_xyz_m": self._tcp_xyz,
                        "observation.object_xyz_m": self._pbvs_object_xyz_m.copy(),
                        "observation.place_xyz_m": self._pbvs_place_xyz_m.copy(),
-                       "observation.grasped": self._policy_held}
+                       "observation.grasped": self._policy_held,
+                       "observation.tau_ext_nm": [j.tau_ext_nm for j in self.joints[:6]],
+                       "observation.f_ext_n": self._gmo_f_ext_n.tolist()}
             action, phase = policy.predict(obs)
             if len(action) != 7 or not all(map(math.isfinite, action)):
                 raise ValueError("策略动作无效")

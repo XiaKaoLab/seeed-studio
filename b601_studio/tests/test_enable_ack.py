@@ -45,13 +45,14 @@ def test_physical_enable_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             patch.setattr(type(c.bus), "is_virtual", property(lambda self: False))
             patch.setattr(c.bus, "send", lambda *a, **kw: pytest.fail("unexpected transmit"))
             with pytest.raises(PermissionError):
-                c.enable_all()
-            with pytest.raises(PermissionError):
                 c.enable_joint(6)
-            c.estop_active = True
+            c.mode = c.mode.MIT_JOINT
             with pytest.raises(PermissionError):
                 c.enable_all()
-            assert c.estop_active
+            c.mode = c.mode.IDLE
+            c.safety.set_profile(c.safety.profile.FULL_POWER)
+            with pytest.raises(PermissionError):
+                c.enable_all()
     finally:
         c.stop()
 

@@ -1,0 +1,422 @@
+/* Studio conversation and Harness tool receipts. Created on 2026-12-25, updated 2026-12-25. */
+.panel-tabs,
+.chat-head,
+.chat-actions,
+.model-login > div,
+.model-list > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.panel-tabs {
+  background: var(--surface-muted);
+  padding: 3px;
+  border-radius: 11px;
+  margin-bottom: 14px;
+}
+.panel-tabs button,
+:where(.arm-chat button:not(.btn)) {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.panel-tabs button {
+  flex: 1;
+  justify-content: center;
+  color: var(--ink-muted);
+  padding: 7px;
+  border-radius: 8px;
+}
+.panel-tabs [aria-pressed="true"] {
+  color: var(--ink);
+  background: white;
+  box-shadow: 0 1px 4px #16191717;
+  font-weight: 600;
+}
+.inspector.chat-open {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: 12px;
+}
+.arm-chat {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+}
+.arm-chat :focus-visible,
+.panel-tabs :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.arm-chat button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.chat-head {
+  padding: 0 2px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.chat-head a {
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+}
+.pick-model,
+.pick-model b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pick-model svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.chat-log,
+.model-login,
+.model-list {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+  padding: 3px;
+}
+.chat-welcome p,
+.arm-chat small {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.arm-chat .model-list > button:not(.btn),
+.arm-chat .slash-list button {
+  width: 100%;
+  justify-content: space-between;
+  padding: 11px 6px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+.slash-list {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  padding: 4px 10px;
+  background: white;
+  box-shadow: var(--shadow-island);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.model-login > div,
+.model-list > div {
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.model-login label {
+  display: block;
+  margin: 12px 0;
+  font-size: 12px;
+}
+.model-login input:not([type="checkbox"]) {
+  display: block;
+  margin-top: 4px;
+  width: 100%;
+  padding: 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  font: inherit;
+}
+.arm-chat .model-list > button:not(.btn) {
+  flex-direction: column;
+  align-items: flex-start;
+}
+.arm-chat .model-list > [aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.model-list > small {
+  margin-top: 14px;
+}
+.arm-chat .btn {
+  margin-top: 12px;
+  width: 100%;
+  justify-content: center;
+}
+.arm-chat [role="alert"] {
+  color: var(--danger);
+  font-size: 12px;
+}
+@media (max-width: 850px) {
+  .topbar .mode-switch {
+    position: fixed;
+    top: 66px;
+    left: 12px;
+  }
+  .topbar .mode-btn {
+    padding: 0 5px;
+  }
+  .inspector {
+    top: 115px;
+    right: 10px;
+    max-width: calc(100vw - 20px);
+  }
+  .topbar {
+    left: 10px;
+    right: 10px;
+    gap: 4px;
+  }
+  .topbar .brand {
+    padding: 0 7px;
+    gap: 5px;
+  }
+  .topbar .brand-text,
+  .topbar-actions .btn-subtle span,
+  .topbar-actions .btn-icon-only {
+    display: none;
+  }
+  .topbar .topbar-actions {
+    gap: 2px;
+    padding: 2px;
+  }
+  .topbar .btn {
+    padding: 0 6px;
+  }
+}
+
+.tool-catalog {
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+}
+.tool-catalog nav {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+  align-items: center;
+}
+.arm-chat .tool-catalog nav button {
+  padding: 6px 10px;
+  border-radius: 9px;
+}
+.arm-chat .tool-catalog nav button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tool-catalog nav button:last-child {
+  margin-left: auto;
+}
+.tool-catalog section {
+  margin: 12px 0;
+  padding: 12px;
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.tool-catalog section button {
+  justify-content: space-between;
+  width: 100%;
+}
+.tool-catalog section span,
+.arm-chat .tool-picker {
+  color: var(--accent);
+  font-size: 12px;
+}
+.tool-catalog p,
+.tool-catalog pre {
+  margin: 7px 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.tool-catalog details {
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.tool-catalog summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+.tool-catalog summary small {
+  float: right;
+  font-size: 11px;
+}
+.tool-catalog summary code {
+  display: block;
+  font-size: 11px;
+  margin: 3px 0 0 14px;
+  color: var(--ink-muted);
+}
+.arm-chat .tool-picker {
+  white-space: nowrap;
+}
+
+.arm-chat {
+  --c-ink: var(--ink);
+  --c-ink-muted: var(--ink-muted);
+  --c-ink-secondary: var(--ink-muted);
+  --c-ink-faint: var(--ink-muted);
+  --c-accent: var(--accent);
+  --c-accent-soft: var(--accent-soft);
+  --c-edge: var(--border);
+  --c-success: var(--accent);
+  --c-danger: var(--danger);
+  --c-surface-card: white;
+  --c-surface-inset: var(--surface-muted);
+  --c-hover: var(--surface-muted);
+  --text-sm: 13px;
+  --text-xs: 11px;
+  --ui-control-height: 30px;
+}
+.chat-head button {
+  padding: 3px;
+}
+.chat-head button:hover,
+.arm-chat button[aria-pressed="true"] {
+  color: var(--accent);
+}
+.chat-welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  justify-content: center;
+  min-height: min(360px, 100%);
+  padding: 8px;
+}
+.chat-welcome strong {
+  font-size: 18px;
+  letter-spacing: -0.4px;
+}
+.chat-welcome p {
+  margin: 0 0 9px;
+}
+.chat-avatar {
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.chat-welcome .chat-avatar {
+  width: 46px;
+  flex-basis: 46px;
+}
+.chat-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.bubble-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.mine {
+  flex-direction: row-reverse;
+}
+.mine .chat-avatar {
+  color: var(--ink-muted);
+  background: var(--surface-muted);
+}
+.bubble {
+  padding: 9px 12px;
+  border-radius: 12px 12px 12px 3px;
+  background: white;
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  align-self: flex-start;
+}
+.mine .bubble {
+  max-width: 75%;
+  background: var(--accent);
+  color: white;
+  border-radius: 12px 12px 3px 12px;
+}
+.response {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.thought {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.thought summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  min-height: 27px;
+}
+.thought[open] summary svg:last-child {
+  transform: rotate(180deg);
+}
+.arm-chat form:not(.model-login) {
+  position: relative;
+}
+.arm-chat form button {
+  justify-content: center;
+}
+.arm-chat select {
+  align-self: center;
+  max-width: 110px;
+  font: inherit;
+  font-size: 12px;
+  padding: 5px;
+  border: none;
+  background: var(--surface-muted);
+  border-radius: 12px;
+  color: var(--ink);
+}
+.arm-chat button[aria-label="回到最新消息"] {
+  border-radius: 50%;
+  padding: 9px;
+  background: white;
+  box-shadow: var(--shadow-island);
+}
+.receipt-stack {
+  max-height: 65%;
+  overflow: auto;
+  padding: 4px;
+}
+.writing:after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  vertical-align: middle;
+  background: var(--accent);
+  margin-left: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .writing:after {
+    animation: stream-pulse 0.8s ease infinite alternate;
+  }
+}
+@keyframes stream-pulse {
+  to {
+    opacity: 0.15;
+  }
+}

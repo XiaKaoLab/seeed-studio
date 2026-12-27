@@ -1,5 +1,5 @@
 // Frontier simulation policy controls and offline lock.
-// Created on 2026-12-19
+// Created on 2026-12-19, updated 2026-12-25
 // @author: https://github.com/Linmoqian
 import { useEffect, useState } from "react";
 import { apiGet, apiPost } from "../api.js";
@@ -29,6 +29,7 @@ const DEFAULT_CHANNEL_BY_IFACE = {
   gs_usb: "0",
   slcan: "COM3",
   canalystii: "0",
+  t2can: "COM10",
 };
 
 const LAB_TABS = [
@@ -44,6 +45,7 @@ const LAB_TABS = [
 ];
 
 export default function CanLabDrawer({
+  onSwitchBus, switching,
   offline,
   open,
   onToggleOpen,
@@ -193,24 +195,8 @@ export default function CanLabDrawer({
   }
 
   async function handleSwitchBus() {
-    if (
-      hwIface !== "virtual" &&
-      !window.confirm(
-        `确认切换至物理 CAN 总线 (${hwIface}:${hwChannel})？\n切换后系统将强制保持失能 IDLE 与 50% 安全限幅。`
-      )
-    ) {
-      return;
-    }
-    try {
-      const res = await apiPost("/api/can/switch", {
-        interface: hwIface,
-        channel: hwChannel,
-        bitrate: 1000000,
-      });
-      onToast(`已切换至 ${res.backend}`);
+    if (await onSwitchBus({interface:hwIface,channel:hwChannel.trim()})) {
       refreshHardwareInfo();
-    } catch (err) {
-      onToast(`切换失败: ${err.message}`);
     }
   }
 
@@ -515,6 +501,7 @@ export default function CanLabDrawer({
                     <option value="gs_usb">gs_usb · CandleLight / USB-CAN</option>
                     <option value="slcan">slcan · 串口转 CAN (COM / ttyACM)</option>
                     <option value="canalystii">canalystii · 创芯科技 Canalyst-II</option>
+                    <option value="t2can">t2can · T-2CAN BRIDGE1 串口桥</option>
                   </select>
                 </div>
                 <div className="form-row">
@@ -527,7 +514,7 @@ export default function CanLabDrawer({
                   />
                 </div>
                 <div className="btn-row">
-                  <button type="button" className="btn btn-primary btn-sm" onClick={handleSwitchBus}>
+                  <button type="button" disabled={offline || switching} className="btn btn-primary btn-sm" onClick={handleSwitchBus}>
                     连接所选总线
                   </button>
                   <button type="button" className="btn btn-subtle btn-sm" onClick={refreshHardwareInfo}>

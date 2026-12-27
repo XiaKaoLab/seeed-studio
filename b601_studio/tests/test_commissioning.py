@@ -1,5 +1,5 @@
 # Verify commissioning gates and fail-closed jog rollback.
-# Created on 2026-12-19
+# Created on 2026-12-19, updated 2026-12-25
 # @author: https://github.com/Linmoqian
 """Unit tests for Stage 2 cold-start commissioning, calibration persistence, and exit gates."""
 
@@ -128,8 +128,9 @@ def test_jog_interlocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenari
                 ctrl.bus.inject_fault(2,"undervoltage")
             else:
                 monkeypatch.setattr(ctrl.bus,"exchange_batch",lambda *args,**kw: BatchReplies())
-            for _ in range(3):
-                ctrl._step_once(time.perf_counter(), .005)
+            base = time.perf_counter()
+            for k in range(22 if scenario == "missed" else 3):  # 105 ms of silence
+                ctrl._step_once(base + k * .005, .005)
         assert ctrl.estop_active and ctrl.mode.value=="IDLE"
         assert all(vm.mode.name == "RESET" for vm in ctrl.bus.motors.values())
         if scenario == "enable_timeout":

@@ -35,9 +35,18 @@ def detect_hardware_interfaces() -> dict[str, Any]:
             {"id": "gs_usb", "label": "CandleLight / gs_usb", "example_channel": "0"},
             {"id": "slcan", "label": "Serial SLCAN (COM / ttyACM)", "example_channel": "COM3"},
             {"id": "canalystii", "label": "创芯科技 Canalyst-II", "example_channel": "0"},
+            {"id": "t2can", "label": "T-2CAN BRIDGE1 (USB 串口桥)", "example_channel": "COM10"},
         ],
         "detected": [],
     }
+    try:
+        from .t2can_bridge import t2can_ports
+
+        info["detected"].extend(
+            {"interface": "t2can", "channel": port} for port in t2can_ports()
+        )
+    except Exception as exc:
+        info["probe_note"] = str(exc)
     try:
         import can  # type: ignore
 
@@ -46,10 +55,10 @@ def detect_hardware_interfaces() -> dict[str, Any]:
             configs = can.detect_available_configs(
                 interfaces=["socketcan", "pcan", "gs_usb", "slcan", "kvaser", "ixxat"]
             )
-            info["detected"] = [
+            info["detected"].extend(
                 {"interface": c.get("interface"), "channel": str(c.get("channel"))}
                 for c in configs
-            ]
+            )
         except Exception as exc:
             info["probe_note"] = str(exc)
     except ImportError:
@@ -93,6 +102,12 @@ class HardwareCanBus(CanTransport):
             raise RuntimeError(
                 "连接真机 CAN 需要安装 python-can: pip install python-can"
             ) from exc
+
+        if self.interface == "t2can":
+            from .t2can_bridge import T2CanBridge
+
+            self._bus = T2CanBridge(self.channel, bitrate=self.bitrate)
+            return
 
         ch: Any = self.channel
         if self.interface in ("gs_usb", "canalystii") and str(ch).isdigit():

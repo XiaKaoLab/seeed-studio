@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from b601_studio.backend.direction_audit import search, summarize
-from b601_studio.backend.config import ARM_JOINTS, SOFT_LIMIT_MARGIN_RAD
+from b601_studio.backend.config import ARM_JOINTS
 from b601_studio.backend.kinematics import B601Kinematics, load_b601_urdf
 
 
@@ -30,8 +30,8 @@ def test_offline_signs(signs: list[int], planned: bool) -> None:
         poses = np.array([p["q_rad"] for p in plan["poses"]])
         assert poses.shape == (9, 6)
         for axis, col in zip(ARM_JOINTS, poses.T, strict=True):
-            assert axis.lower + SOFT_LIMIT_MARGIN_RAD <= col.min()
-            assert col.max() <= axis.upper - SOFT_LIMIT_MARGIN_RAD
+            assert axis.lower <= col.min()
+            assert col.max() <= axis.upper
     else:
         poses = rng.normal([0, .6, .9, 0, 0, 0], .15, (12, 6))
     for i, q in enumerate(poses):

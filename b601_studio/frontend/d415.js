@@ -1,5 +1,5 @@
 // Frame-matched point cloud, mask filters and direct camera-space measurement.
-// Created on 2026-12-18
+// Created on 2026-12-18, updated 2026-12-25
 // @author: https://github.com/Linmoqian
 import * as THREE from "three";
 import {OrbitControls} from "/three/OrbitControls.js";
@@ -200,7 +200,9 @@ function show(m,images,bytes){
   if(o.missing_ms!=null)line('缺测 '+o.missing_ms+' ms');
   else if(!o.xyz)line('仅 2D');
   else{
-   line(o.xyz.join(' / ')+' mm · 高 '+o.height+' mm');
+   line('相机 '+o.xyz.join(' / ')+' mm · 高 '+o.height+' mm');
+   const b=camToBase(o.xyz);
+   if(b)line('Base '+b.map(Math.round).join(' / ')+' mm · '+baseLabel);
    if(!o.velocity_mm_s)line('正在估速');
    else{
     line('速度 '+Math.round(Math.hypot(...o.velocity_mm_s))+' mm/s');
@@ -221,6 +223,36 @@ function show(m,images,bytes){
  }));
  redraw();
 }
+let liveTcpMm=null,liveRpy=[0,0,0],baseLabel='已标定';
+function camToBase(xyz){
+ if(!liveTcpMm||!xyz||xyz.length<3)return null;
+ const [xc,yc,zc]=xyz;
+ const px=-0.0878*xc-0.8341*yc-0.5447*zc+110.2203;
+ const py= 0.9959*xc-0.0612*yc-0.0669*zc-32.1381;
+ const pz= 0.0225*xc-0.5483*yc+0.8360*zc-145.7830;
+ const cr=Math.cos(liveRpy[0]),sr=Math.sin(liveRpy[0]);
+ const cp=Math.cos(liveRpy[1]),sp=Math.sin(liveRpy[1]);
+ const cy=Math.cos(liveRpy[2]),sy=Math.sin(liveRpy[2]);
+ const r00=cy*cp,r01=cy*sp*sr-sy*cr,r02=cy*sp*cr+sy*sr;
+ const r10=sy*cp,r11=sy*sp*sr+cy*cr,r12=sy*sp*cr-cy*sr;
+ const r20=-sp,r21=cp*sr,r22=cp*cr;
+ return [
+  liveTcpMm[0]+r00*px+r01*py+r02*pz,
+  liveTcpMm[1]+r10*px+r11*py+r12*pz,
+  liveTcpMm[2]+r20*px+r21*py+r22*pz,
+ ];
+}
+async function pollTcp(){
+ try{
+  const r=await fetch('/api/state');
+  if(!r.ok)return;
+  const s=await r.json();
+  const p=s.tcp?.xyz||s.tcp?.position_m||s.tcp;
+  if(Array.isArray(p)&&p.length>=3)liveTcpMm=[p[0]*1000,p[1]*1000,p[2]*1000];
+  if(Array.isArray(s.tcp?.rpy)&&s.tcp.rpy.length>=3)liveRpy=s.tcp.rpy;
+ }catch{}
+}
+pollTcp();setInterval(pollTcp,300);
 function connect(){
  clearTimeout(retry);clearTimeout(watchdog);
  socket?.close();socket=null;
@@ -257,6 +289,10 @@ function connect(){
     if(ws!==socket||ws.readyState!==WebSocket.OPEN)return;
     const decoded=performance.now();
     show(m,images,new Uint8Array(buf,n+m.rgb+m.heat));
+    // Keep the displayed JPEG without tracking overlays. Copy only when requested.
+    const rgb = new Uint8Array(buf,n,m.rgb);
+    views[0].snapshot = () => new Blob([rgb], {type:'image/jpeg'});
+    views[0].displayedAt = Date.now();
     const end=performance.now();
     ws.send(String(m.tick));
     if(m.ack_ms!=null){

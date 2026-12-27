@@ -1,4 +1,4 @@
-<!-- D415 tabletop explorer. Created on 2026-12-18
+<!-- D415 tabletop explorer and Taichu Q&A. Created on 2026-12-18, updated 2026-12-25
 @author: https://github.com/Linmoqian -->
 <!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -21,12 +21,33 @@ article span{display:block}article span:last-child{color:var(--accent)}article,f
 output,#stats,#hud,article span{font:13px/1.6 Consolas,monospace;font-variant-numeric:tabular-nums}
 #stats{margin:6px 0;color:var(--muted)}footer{justify-content:space-between}p{color:var(--muted);font-size:13px}
 @media(max-width:760px){main{grid-template-columns:1fr}aside{grid-template-columns:1fr 1fr}body{padding:12px}}
+#taichu{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin:12px 0}
+#taichu header,#taichu .compose{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#taichu header{margin-bottom:12px}#taichu strong{font-size:16px}#taichu small{letter-spacing:0}
+#question{flex:1;min-width:180px;padding:10px;border:1px solid var(--line);border-radius:10px;font:inherit}
+#send{color:white;background:var(--accent);font-weight:600}#taichu :disabled{opacity:.6;cursor:wait}
+#media{max-width:230px}#reply{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;margin-top:10px}
+#source{color:var(--muted);font-size:13px}#source[data-error=true]{color:#ab3425}
+@media(max-width:760px){#question{flex-basis:100%}#media{max-width:100%}}
 </style>
 <header><div><small>B601-RS　/　D415 RGB-D</small><h1>四维时空感知</h1></div>
 <select id="quality"><option value="2">均衡 · 2×</option><option value="1">全分辨率</option><option value="4">流畅 · 4×</option></select>
 <button id="reset">重置视角</button><button id="pause">暂停预览</button></header>
 <nav><button data-mode="0" aria-pressed="true">彩色点云</button><button data-mode="1">桌面高亮</button><button data-mode="2">桌上前景</button><button data-mode="3">识别目标</button><button id="traces" aria-pressed="true">运动轨迹</button><button id="envelope" aria-pressed="true">预测椭球</button></nav>
 <div id="stats">正在读取相机</div>
+<form id="taichu">
+<header><strong>太初视觉问答</strong><small>JACK · ZDTaichu5.1-4B</small>
+<span id="source" role="status">仅发送所选内容，不执行机械臂动作</span></header>
+<div class="compose">
+<select id="inputMode" aria-label="输入来源">
+<option value="rgb">当前 RGB 画面</option><option value="file">图片或视频</option><option value="text">仅文字</option>
+</select>
+<input id="media" aria-label="选择图片或 MP4" type="file" accept="image/jpeg,image/png,video/mp4" hidden>
+<input id="question" aria-label="向太初提问" maxlength="2000" placeholder="桌上有哪些物体？夹爪在什么位置？">
+<button id="send">发送给太初</button>
+</div>
+<div id="reply" aria-live="polite" hidden></div>
+</form>
 <main><div id="cloud"><div id="hud">等待点云</div><div id="hint">拖动旋转 · 滚轮缩放 · 右键平移</div></div>
 <aside><figure><canvas width="848" height="480"></canvas><label>RGB</label></figure>
 <figure><canvas width="848" height="480"></canvas><label>对齐深度</label></figure></aside></main>
@@ -35,4 +56,73 @@ output,#stats,#hud,article span{font:13px/1.6 Consolas,monospace;font-variant-nu
 <footer><b>单点测距</b><output id="probe">点击右侧彩色或深度画面</output></footer>
 <p>青色实线为最近 1 秒观测，黄绿虚线为 100 ms 匀速预测。橙色椭球为IMM 匀速与加速模型的 +100 ms 观测范围。积累 20 次后按近期误差调整尺度，目标覆盖 95%，无覆盖保证。命中数按后续插值观测统计。编号仅在本次连接有效。<br>误差 P90 对比预测与后续插值观测，最近最多 60 次，间隔超过 75 ms 重新统计。该数值不代表绝对定位精度。<br>相机坐标 XYZ（mm）· X 向右，Y 向下，Z 向前。类别为视觉候选，坐标为可见表面中位数，高度为相对桌面的第 95 百分位。仅 2D 表示深度不足。未标定到机械臂基座。</p>
 <script type="importmap">{"imports":{"three":"/three/three.module.js"}}</script>
-<script type="module" src="/viewer.js"></script></html>
+<script type="module" src="/viewer.js"></script>
+<script type="module">
+const form = document.querySelector('#taichu');
+const mode = form.querySelector('#inputMode'), file = form.querySelector('#media');
+const prompt = form.querySelector('#question'), status = form.querySelector('#source');
+const reply = form.querySelector('#reply'), send = form.querySelector('#send');
+const rgb = document.querySelector('figure canvas');
+function notify(text, error=false) {
+  status.textContent = text;
+  status.dataset.error = String(error);
+}
+mode.onchange = () => {
+  file.hidden = mode.value !== 'file';
+  file.value = '';
+  reply.hidden = true;
+  prompt.placeholder = mode.value === 'text' ? '输入问题' : '留空可自动描述画面或视频中的变化';
+  notify(file.hidden ? '仅发送所选内容，不执行机械臂动作' : 'JPEG / PNG ≤ 8 MiB，MP4 ≤ 32 MiB、120 秒、1080p');
+};
+file.onchange = () => { reply.hidden = true; };
+function readMedia(blob) {
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('文件读取失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+form.onsubmit = async event => {
+  event.preventDefault();
+  if (send.disabled) return;
+  const start = performance.now();
+  reply.hidden = true;
+  try {
+    let blob, source = '文字';
+    if (mode.value === 'rgb') {
+      if (!rgb.snapshot) throw new Error('尚无 RGB 画面，可改用图片或视频');
+      blob = rgb.snapshot();
+      source = 'RGB · ' + new Date(rgb.displayedAt).toLocaleTimeString();
+    } else if (mode.value === 'file') {
+      blob = file.files[0];
+      if (!blob || !['image/jpeg','image/png','video/mp4'].includes(blob.type))
+        throw new Error('请选择 JPEG、PNG 或 MP4 文件');
+      if (!blob.size || blob.size > (blob.type === 'video/mp4' ? 32 : 8)*1024**2)
+        throw new Error('请检查文件大小，图片上限 8 MiB，视频上限 32 MiB');
+      source = blob.name;
+    } else if (!prompt.value.trim()) throw new Error('请输入问题');
+    for (const el of form.elements) el.disabled = true;
+    notify(source + ' · 正在分析…');
+    const body = {prompt: prompt.value.trim() || (blob.type === 'video/mp4'
+      ? '按时间顺序简述视频中的动作和物体变化。' : '简述画面中的物体、相对位置和可见的夹爪状态。')};
+    if (blob) body.media = await readMedia(blob);
+    const options = {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(130000)};
+    const path = '/api/taichu/ask';
+    let response = await fetch(path,options);
+    // A live CAN session may still be serving the previous API.
+    if ([404,405].includes(response.status) && ['127.0.0.1:8601','localhost:8601'].includes(location.host))
+      response = await fetch('http://127.0.0.1:8602'+path,options);
+    const result = await response.json();
+    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '请检查输入内容');
+    reply.textContent = result.answer;
+    reply.hidden = false;
+    notify(source + ' · ' + ((performance.now()-start)/1000).toFixed(2) + ' 秒' + (result.truncated?' · 已达输出上限':''));
+  } catch (err) {
+    notify(err.name==='TimeoutError'?'等待太初超时':err instanceof TypeError?'无法连接 Studio 推理服务':err.message,true);
+  } finally {
+    for (const el of form.elements) el.disabled = false;
+  }
+};
+</script></html>

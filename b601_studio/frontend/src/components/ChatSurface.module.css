@@ -1,0 +1,301 @@
+/* 对话输入与建议使用紧凑胶囊、细边框和轻量工具入口。
+ * Created on 2026-10-18; Updated on 2026-12-25
+ * @author: https://github.com/Linmoqian
+ */
+.footer {
+  container-type: inline-size;
+  padding: 8px 12px;
+}
+.viewport {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+.messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scroll-behavior: auto;
+  scrollbar-width: none;
+}
+.messages::-webkit-scrollbar {
+  display: none;
+}
+.messageContent {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 16px;
+}
+.latest {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+}
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0;
+  padding: 2px;
+  border: 1px solid var(--c-edge);
+  border-radius: 28px;
+  background: #fff;
+}
+
+.composer:focus-within {
+  border-color: var(--c-accent);
+  box-shadow: 0 0 0 2px var(--c-accent-soft);
+}
+
+.tools {
+  position: relative;
+  display: flex;
+  flex-shrink: 0;
+}
+
+.tools > button {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.tools > button:hover {
+  color: var(--c-accent);
+}
+
+.input {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  max-height: 176px;
+  padding: 9px 6px;
+  border: 0;
+  border-radius: 0;
+  background: #fff;
+  color: var(--c-ink);
+  font: inherit;
+  font-size: 14px;
+  line-height: 24px;
+  resize: none;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.input::-webkit-scrollbar {
+  display: none;
+}
+
+.input::placeholder {
+  color: var(--c-ink-muted);
+}
+
+/* 输入区与工具栏共用外框，避免对话区通用焦点线横穿工具栏。 */
+.composer > .input:focus-visible {
+  outline: none;
+}
+
+.action {
+  position: relative;
+  display: grid;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #fff;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.action::before {
+  position: absolute;
+  inset: 4px;
+  border-radius: inherit;
+  content: "";
+}
+
+.action svg {
+  position: relative;
+}
+
+.action:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: -2px;
+}
+
+.send {
+  color: var(--c-accent-ink, #fff);
+}
+
+.send::before {
+  background: var(--c-accent);
+}
+
+.send:disabled {
+  color: var(--c-ink-faint);
+  cursor: default;
+}
+
+.send:disabled::before {
+  background: #fff;
+}
+
+.stop {
+  color: var(--c-danger);
+}
+
+.stop::before {
+  border: 1px solid var(--c-edge);
+  background: #fff;
+}
+
+.stop:hover::before {
+  border-color: var(--c-danger);
+}
+
+.queueCount {
+  flex-shrink: 0;
+  align-self: center;
+  padding: 0 4px;
+  color: var(--c-ink-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 按侧栏宽度换行，保留44px触控区，避免工具把文本挤成窄列。 */
+@container (max-width: 420px) {
+  .composer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto auto;
+    border-radius: 24px;
+  }
+
+  .input {
+    grid-area: 1 / 1 / 2 / -1;
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: 22px 22px 0 0;
+  }
+
+  .tools {
+    grid-area: 2 / 1;
+  }
+  .queueCount {
+    grid-area: 3 / 1 / 4 / -1;
+    justify-self: end;
+    padding: 0 12px 4px;
+  }
+  .send {
+    grid-area: 2 / 3;
+  }
+  .stop {
+    grid-area: 2 / 4;
+  }
+}
+
+.status {
+  margin-top: 6px;
+  padding: 0 4px;
+  color: var(--c-ink-faint);
+  font-size: 11px;
+}
+
+.screenReaderStatus {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.suggestion {
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 1px solid var(--c-edge);
+  border-radius: 24px;
+  background: #fff;
+  color: var(--c-ink-muted);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.suggestion:hover,
+.suggestion:focus-visible {
+  border-color: var(--c-accent);
+  color: var(--c-accent);
+}
+
+.suggestion:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.guideInput {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--c-edge);
+  border-radius: 14px;
+  padding: 9px 12px;
+  margin-bottom: 7px;
+  color: var(--c-ink);
+  font: inherit;
+}
+.guideHint,
+.guideNote {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  color: var(--c-accent);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.guideHint {
+  height: 44px;
+  padding-left: 10px;
+}
+.guideNote {
+  justify-content: end;
+  padding-right: 36px;
+}
+.timeline {
+  font-size: 12px;
+  color: var(--c-ink-muted);
+  line-height: 1.65;
+}
+.timeline {
+  margin: 4px 0 0 5px;
+  padding-left: 13px;
+  border-left: 1px solid var(--c-edge);
+}
+.timeline div {
+  position: relative;
+  padding: 2px 0;
+}
+.timeline div:before {
+  content: "";
+  position: absolute;
+  left: -16px;
+  top: 9px;
+  background: var(--c-edge);
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+}
+.timeline div:last-child {
+  color: var(--c-ink);
+  font-weight: 500;
+}
+.timeline div:last-child:before {
+  background: var(--c-accent);
+}

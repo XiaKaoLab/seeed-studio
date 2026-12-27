@@ -1,3 +1,5 @@
+// Studio connection target, modes and power controls.
+// Created on 2026-12-19, updated 2026-12-25
 import {
   IconCrosshair,
   IconFeather,
@@ -19,6 +21,7 @@ const MODES = [
 ];
 
 export default function TopBar({
+  hardware, switching, onSwitchBus,
   telemetry,
   wsOnline,
   activeView,
@@ -39,8 +42,10 @@ export default function TopBar({
       ? "brand-mark idle"
       : "brand-mark";
 
-  const busText = !wsOnline
+  const bus = telemetry?.bus;
+  const busText = switching ? "连接切换中…" : !wsOnline
     ? "离线重连..."
+    : !bus?.connected ? "总线未连接"
     : telemetry
       ? `${telemetry.bus.virtual ? "SIM" : telemetry.bus.backend} · ${Math.round(telemetry.loop_hz)} Hz`
       : "...";
@@ -54,6 +59,17 @@ export default function TopBar({
         <div className="brand-text">
           <span className="brand-title">B601-RS</span>
           <span className="brand-sub mono">{busText}</span>
+        </div>
+        <div className="arm-target" role="group" aria-label="连接机械臂">
+          {[true,false].map(virtual => {
+            const selected = bus?.connected && bus.virtual === virtual;
+            return <button type="button" key={String(virtual)} aria-pressed={Boolean(selected)}
+              disabled={!wsOnline || switching || selected}
+              title={virtual ? "切换至内置仿真" : `连接 ${hardware.interface} · ${hardware.channel}，可在总线面板修改`}
+              onClick={() => onSwitchBus(virtual ? {interface:"virtual",channel:"vcan0"} : hardware)}>
+              {virtual ? "仿真" : "实机"}
+            </button>;
+          })}
         </div>
       </div>
 

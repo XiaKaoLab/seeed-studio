@@ -5,6 +5,7 @@ export default function TcpHud({ telemetry, onResetCamera }) {
   const vbus = telemetry?.joints?.[0]?.vbus ?? 48.0;
   const stepMs = telemetry?.perf?.step_compute_ms ?? 0;
   const jitterMs = telemetry?.perf?.cycle_jitter_p99_ms ?? 0;
+  const fExtNorm = telemetry?.gmo?.f_ext_norm_n ?? 0;
 
   return (
     <aside className="tcp-hud" aria-label="末端实时位姿">
@@ -25,6 +26,9 @@ export default function TcpHud({ telemetry, onResetCamera }) {
       </div>
       <div className="tcp-meta">
         <span>{vbus.toFixed(1)}V</span>
+        {telemetry?.gmo?.enabled && (
+          <span title="降噪 GMO 末端外力模长 |F_ext|">F {fExtNorm.toFixed(2)}N</span>
+        )}
         <span title="200 Hz 单步计算耗时">{stepMs.toFixed(2)}ms</span>
         <span title="P99 周期抖动">±{jitterMs.toFixed(2)}ms</span>
         <button
