@@ -1,5 +1,5 @@
 # Verify guard limits, profile transitions and control-loop budgets.
-# Created on 2026-12-18
+# Created on 2026-12-18, updated 2026-12-25
 # @author: https://github.com/Linmoqian
 """Automated Safety Interlock & 200 Hz Performance Regression Tests (enforcing AGENTS.md)."""
 
@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from b601_studio.backend.config import B601_RS_JOINTS, PRESET_POSES, SOFT_LIMIT_MARGIN_RAD
+from b601_studio.backend.config import B601_RS_JOINTS, PRESET_POSES
 from b601_studio.backend.controller import B601Controller
 from b601_studio.backend.kinematics import B601Kinematics, load_b601_urdf
 from b601_studio.backend.safety import SafetyGuard, SafetyProfile
@@ -38,18 +38,16 @@ def test_default_safe_debug_profile_and_full_power_unlock():
     assert math.isclose(guard.limits.max_joint_vel, 4.0)
 
 
-def test_soft_limit_3deg_inset_and_slew_rate_limiter():
+def test_soft_limits_and_slew_rate_limiter():
     guard = SafetyGuard(SafetyProfile.SAFE_DEBUG)
     j2 = B601_RS_JOINTS[1]  # hard limits [0.0, 3.14]
-    lo, hi = guard.soft_limits(j2)
-    assert math.isclose(lo, j2.lower + SOFT_LIMIT_MARGIN_RAD, abs_tol=1e-5)
-    assert math.isclose(hi, j2.upper - SOFT_LIMIT_MARGIN_RAD, abs_tol=1e-5)
+    assert guard.soft_limits(j2) == (j2.lower, j2.upper)
 
     # Massive step command in 5 ms (200 Hz) must be slew-rate clamped to 1.5 * 0.005 = 0.0075 rad
     res = guard.filter_mit_command(
         spec=j2,
         q_prev=1.0,
-        q_des=3.14,  # exceeds soft upper limit AND step jump
+        q_des=4.0,  # exceeds upper limit AND step jump
         dq_des=10.0,
         kp=500.0,
         kd=4.0,
@@ -68,12 +66,10 @@ def test_thermal_and_single_fault_interlocks():
     now = 100.0
     guard.mark_active(now)
 
-    # 66 C -> warning only, no trip
+    # 66 C -> no trip
     assert guard.evaluate_motor_health(1, 66.0, [], True, now=now + 0.005) is None
-    warns = guard.refresh_warnings([(1, 66.0), (2, 35.0)])
-    assert len(warns) == 1 and "ID 1" in warns[0]
 
-    # 75.5 C -> mandatory thermal trip
+    # 75.5 C -> thermal trip
     trip = guard.evaluate_motor_health(1, 75.5, [], True, now=now + 0.010)
     assert trip is not None and "过温" in trip
 
@@ -83,22 +79,16 @@ def test_thermal_and_single_fault_interlocks():
     assert trip_fault is not None and "stall" in trip_fault
 
 
-def test_can_watchdog_missed_frames_and_timeout():
+def test_can_watchdog_timeout():
     guard = SafetyGuard()
     t0 = 200.0
     guard.mark_active(t0)
 
-    # 2 consecutive misses -> still tolerated
-    assert guard.evaluate_motor_health(2, 32.0, [], False, now=t0 + 0.005) is None
-    assert guard.evaluate_motor_health(2, 32.0, [], False, now=t0 + 0.010) is None
-    # 3rd consecutive miss -> watchdog trip
-    trip = guard.evaluate_motor_health(2, 32.0, [], False, now=t0 + 0.015)
-    assert trip is not None and "看门狗" in trip
-
-    # Timeout > 50 ms silence
-    guard.mark_active(t0 + 1.0)
-    assert guard.evaluate_motor_health(4, 30.0, [], True, now=t0 + 1.010) is None
-    trip_to = guard.evaluate_motor_health(4, 30.0, [], False, now=t0 + 1.065)
+    # The project threshold is strictly greater than 100 ms since the last valid reply.
+    last = t0 + 0.010
+    assert guard.evaluate_motor_health(4, 30.0, [], True, now=last) is None
+    assert guard.evaluate_motor_health(4, 30.0, [], False, now=last + 0.100) is None
+    trip_to = guard.evaluate_motor_health(4, 30.0, [], False, now=last + 0.101)
     assert trip_to is not None and ("超时" in trip_to or "看门狗" in trip_to)
 
 
@@ -178,6 +168,6 @@ def test_mit_bounds_follow_profile_and_replaced_joint_spec() -> None:
                 assert cmd.dq_cmd == sign * (2.0 if joint.is_gripper else guard.limits.max_joint_vel)
     joint = B601_RS_JOINTS[0]
     reduced = replace(joint, max_effort=2.0, upper=0.4)
-    cmd = guard.filter_mit_command(reduced, 0.35, 1.0, 0.0, 20.0, 0.5, 18.0, 0.005)
+    cmd = guard.filter_mit_command(reduced, 0.4, 1.0, 0.0, 20.0, 0.5, 18.0, 0.005)
     assert cmd.tau_ff == 1.0
-    assert cmd.q_cmd == pytest.approx(0.4 - SOFT_LIMIT_MARGIN_RAD)
+    assert cmd.q_cmd == pytest.approx(0.4)

@@ -1,5 +1,5 @@
 # Shared B601 hardware specifications and simulation defaults.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Hardware specification and defaults for Seeed Studio reBot Arm B601-RS."""
 
@@ -115,11 +115,11 @@ CAN_BITRATE = 1_000_000
 CONTROL_LOOP_HZ = 200.0
 
 # Safety interlock constants (see AGENTS.md)
-SOFT_LIMIT_MARGIN_RAD = 0.05236  # 3.0 deg inset from URDF mechanical hard stops
-TEMP_WARN_C = 65.0
 TEMP_TRIP_C = 75.0
-WATCHDOG_TIMEOUT_S = 0.050       # 50 ms max CAN silence while active
-WATCHDOG_MAX_MISSED = 3          # 3 consecutive dropped feedback frames triggers E-STOP
+CAN_STATUS_TIMEOUT_S = 0.004    # Existing controller status observation window
+CAN_ACK_TIMEOUT_S = 0.025       # Non-periodic enable/disable ACK window for USB-serial CAN bridges
+CAN_TX_TIMEOUT_S = 0.001        # Bound adapter queue waits when supported by the driver
+WATCHDOG_TIMEOUT_S = 0.100       # 100 ms max CAN silence while active
 SINGULARITY_MANIP_THRESHOLD = 0.003
 
 # Workspace table Z-fence & collision observer defaults

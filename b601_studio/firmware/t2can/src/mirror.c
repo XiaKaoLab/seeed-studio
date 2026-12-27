@@ -1,7 +1,7 @@
 // Optional commissioning repair: fixed zero-to-6000 timeout transition only.
 // B601_VERIFY: read-only commissioning and local J6 dry-run deadline.
 // LILYGO T-2CAN-FD V1.0 leased Type 24 telemetry with per-axis cache and CRC over USB Serial/JTAG.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 #include <stdio.h>
 #include "hal/usb_serial_jtag_ll.h"
@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static spi_device_handle_t mcp;
 typedef struct {
@@ -159,7 +160,9 @@ static bool mode_a(uint8_t mode) {
     return false;
 }
 
-static void probe_a(unsigned axis, bool internal, log_item_t *result) {
+// Fixed, zero-gain position test vectors for internal loopback only.
+static void probe_a(unsigned axis, bool internal, log_item_t *result, unsigned vector) {
+    if(vector && (!internal || axis!=6 || vector>6)) return;
     result->channel='!';
     result->na=axis;
     result->nb=internal;
@@ -179,8 +182,18 @@ static void probe_a(unsigned axis, bool internal, log_item_t *result) {
     if (off!=256 || !(rd(0x6c)&1) || !(rd(2)&1) || rd(0x6a)!=0) return;
     uint16_t addr=0x400+off;
     uint8_t tx[16]={0},check[16];
-    const uint32_t id=0xff00u | axis;
-    uint32_t packed=id<<11;
+    uint32_t id=0xff00u | axis;
+    if(vector){
+        static const int degrees[]={0,1,-1,5,-5,10,-10};
+        // 4 pi rad = 720 degrees. Neutral velocity and torque, Kp=Kd=0.
+        uint16_t position=(degrees[vector]+720)*65535u/1440u;
+        id=(1u<<24)|(32767u<<8)|6u;
+        tx[8]=position>>8;
+        tx[9]=position&255;
+        tx[10]=0x7f;
+        tx[11]=0xff;
+    }
+    uint32_t packed=(id>>18)|((id&0x3ffffu)<<11);
     memcpy(tx,&packed,4);
     tx[4]=0x18;
     uint8_t wire[18]={0x20|(addr>>8),addr&255};
@@ -190,6 +203,7 @@ static void probe_a(unsigned axis, bool internal, log_item_t *result) {
     burst(addr,check,sizeof(check));
     memcpy(&result->max_gap_us,check,4);
     if (memcmp(tx,check,sizeof(tx)) || (rd(0x60)&1)) return;
+    if(vector && (rd(2)>>5)!=2) return;
     int64_t start=esp_timer_get_time();
     wr(0x69,3);
     result->a=true;
@@ -244,7 +258,11 @@ static void batch(log_item_t *r,int round) {
     if(rd(2)!=0x81 || word(4)!=0x001e0703 || (word(0x68)&0xffff00ff)!=0x80 || !mode_a(6)) return;
     if(word(0x70)!=256 || !(rd(0x6c)&1) || !(rd(2)&1) || rd(0x6a) || word(0x34)) return;
     bool fast=true;
-    bool pipeline=false;
+#if defined(B601_PC_FEEDBACK) && defined(B601_TIMEOUT_REPAIR)
+    const bool pipeline = round == 1;
+#else
+    const bool pipeline = false;
+#endif
     compact=false;
     // Only position reads may overlap. One outstanding successor at most.
     // UUID verification is strictly serial.
@@ -306,8 +324,14 @@ static bool locked_timeout(unsigned id) {
     if(scan.na!=7) return false;
     memset(&scan,0,sizeof(scan));
     if(!mode_a(4)) return false;
+    batch(&scan,2);
+    if(scan.na!=7) return false;
+    for(unsigned i=0;i<7;i++) if(scan.values[i]&255u) return false;
+    memset(&scan,0,sizeof(scan));
     batch(&scan,3);
-    if(scan.na!=7 || scan.values[id-1]!=0 || (rd(0x60)&1) || word(0x70)!=256) return false;
+    if(scan.na!=7) return false;
+    for(unsigned i=0;i<7;i++) if(scan.values[i] && scan.values[i]!=6000) return false;
+    if(scan.values[id-1]!=0 || (rd(0x60)&1) || word(0x70)!=256) return false;
     uint8_t wire[18]={0x25,0,0,0,0,0,0x18,0,0,0,0x28,0x70,0,0,0x70,0x17,0,0},check[16];
     uint32_t packed=((0xff00u|id)<<11)|(18u<<6);
     memcpy(wire+2,&packed,4);
@@ -330,7 +354,7 @@ static bool locked_timeout(unsigned id) {
 }
 #endif
 
-#ifndef B601_TIMEOUT_REPAIR
+#if !defined(B601_TIMEOUT_REPAIR) || defined(B601_PC_FEEDBACK)
 static bool toggle_report(unsigned id,bool on){
     if(id<1 || id>7 || (rd(0x69)&2) || word(0x70)!=256) return false;
     uint8_t wire[18]={0x25,0,0,0,0,0,0x18,0,0,0,1,2,3,4,5,6,on,0},check[16];
@@ -457,11 +481,11 @@ static void dry_run(log_item_t *r, int64_t start) {
 }
 #endif
 
-#if defined(B601_VERIFY) && !defined(B601_TIMEOUT_REPAIR)
+#if defined(B601_VERIFY) && (!defined(B601_TIMEOUT_REPAIR) || defined(B601_PC_FEEDBACK))
 #include "shadow_window.h"
 // Passive measurement only. No reference generation or actuator output.
-static bool speed_register(uint16_t key,uint32_t *bits,uint32_t *stamp,int64_t start){
-    if((key!=0x701b && key!=0x7019) || (rd(0x60)&1) || (rd(0x69)&2) ||
+static bool j6_register(uint16_t key,uint32_t *bits,uint32_t *stamp,int64_t start){
+    if((key!=0x701b && key!=0x7019 && key!=0x700b) || (rd(0x60)&1) || (rd(0x69)&2) ||
        word(0x70)!=256 || !prepare(5,false,key)) return false;
     int64_t end=esp_timer_get_time()+2500;
     wr(0x69,3);
@@ -483,6 +507,72 @@ static bool speed_register(uint16_t key,uint32_t *bits,uint32_t *stamp,int64_t s
 #include "j6_imm.h"
 #include "j6_projection.h"
 #include "esp_cpu.h"
+// Board-clock observation only. CAN task owns this buffer. No USB writes
+// during capture. Fetch immutable pages only after verified report shutdown.
+static uint8_t sync_rows[360][16];
+static unsigned sync_count;
+static uint32_t sync_token;
+
+static void sync_window(log_item_t *r,verify_command_t start){
+    r->channel='S';
+    r->request_id=start.request_id;
+    sync_token=0;
+    sync_count=0;
+    log_item_t scan={0};
+    batch(&scan,0);
+    if(scan.na!=7 || esp_timer_get_time()-start.received_us>=15000) return;
+    unsigned last=0;
+    int64_t beat=start.received_us,seen[7]={0};
+    for(unsigned id=1;id<=7;id++){
+        last=id;
+        if(!toggle_report(id,true)) goto sync_cleanup;
+    }
+    int64_t begin=esp_timer_get_time();
+    while(esp_timer_get_time()-begin<400000){
+        int64_t now=esp_timer_get_time();
+        if(now-beat>=50000 || now-start.received_us>=450000) goto sync_cleanup;
+        verify_command_t cmd;
+        if(xQueueReceive(commands,&cmd,0)){
+            if(cmd.code!=6 || cmd.received_us<beat || cmd.received_us-beat>=50000) goto sync_cleanup;
+            beat=cmd.received_us;
+        }
+        for(int i=0;i<7;i++)
+            if(now-(seen[i]?seen[i]:begin)>=15000) goto sync_cleanup;
+        frame_t f={0};
+        if(!poll_a(&f)){
+            ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(1));
+            continue;
+        }
+        unsigned id=(f.id>>8)&255;
+        if(!f.ext || f.rtr || f.dlc!=8 || id<1 || id>7) goto sync_cleanup;
+        if((f.id&0xffff00ff)==0x020000ff) continue;
+        if((f.id&0xffff00ff)!=0x180000ff || shadow_word(f.data+6)>=650 ||
+           sync_count>=360 || (seen[id-1] && ready_us-seen[id-1]>=15000)) goto sync_cleanup;
+        seen[id-1]=ready_us;
+        uint32_t stamp=ready_us-start.received_us;
+        uint8_t *row=sync_rows[sync_count++];
+        memcpy(row,&stamp,4);
+        memcpy(row+4,&f.id,4);
+        memcpy(row+8,f.data,8);
+    }
+    r->a=true;
+sync_cleanup:
+    r->poll_hz=esp_timer_get_time()-start.received_us;
+    r->na=sync_count;
+    r->b=true;
+    for(unsigned id=1;id<=last;id++){
+        bool off=false;
+        for(int n=0;n<3 && !off;n++) off=toggle_report(id,false);
+        if(!off) r->b=false;
+    }
+    int64_t end=esp_timer_get_time()+120000;
+    while(esp_timer_get_time()<end){
+        frame_t f={0};
+        if(poll_a(&f) && esp_timer_get_time()>end-100000) r->b=false;
+    }
+    if(word(0x34)) r->b=false;
+}
+
 static void speed_window(log_item_t *r,int64_t start){
     r->channel='V';
 
@@ -518,8 +608,8 @@ static void speed_window(log_item_t *r,int64_t start){
         if(f.id!=0x180006ff || shadow_word(f.data+6)>=650 || ready_us-last>=15000) break;
         last=ready_us;
         log_item_t row={.channel='v',.na=r->na,.frame=f,.poll_hz=last-start};
-        if(!speed_register(0x701b,&row.values[0],&row.us[0],start) ||
-           !speed_register(0x7019,&row.values[1],&row.us[1],start)) break;
+        if(!j6_register(0x701b,&row.values[0],&row.us[0],start) ||
+           !j6_register(0x7019,&row.values[1],&row.us[1],start)) break;
         float q;
         memcpy(&q,&row.values[1],4);
         uint32_t begin=esp_cpu_get_cycle_count();
@@ -551,29 +641,188 @@ cleanup_speed:
 }
 
 // Dedicated RESET-to-RESET diagnostic only. No fault clear, no enable.
-static bool disable_j6_reset(log_item_t *r){
-    if((rd(0x60)&1) || (rd(0x69)&2) || word(0x70)!=256 || word(0x34)) return false;
+static bool disable_j6_reset(log_item_t *r,int64_t trigger){
+    if((rd(0x69)&2) || word(0x70)!=256) return false;
     uint8_t wire[18]={0x25,0,0,0,0,0,0x18},check[16];
     uint32_t packed=(0xff06u<<11)|(4u<<6);
     memcpy(wire+2,&packed,4);
     spi_transaction_t tx={.length=144,.tx_buffer=wire};
     if(spi_device_polling_transmit(mcp,&tx)!=ESP_OK) return false;
     burst(0x500,check,16);
-    if(memcmp(check,wire+2,16) || (rd(0x60)&1)) return false;
+    if(memcmp(check,wire+2,16)) return false;
+    // Bound the drain. Any stale ACK or unknown frame invalidates attribution,
+    // but never prevents the disable transmission.
+    bool clean=!word(0x34);
+    int64_t drain_end=esp_timer_get_time()+400;
+    for(unsigned i=0;i<7 && esp_timer_get_time()<drain_end;i++){
+        frame_t queued={0};
+        if(!poll_a(&queued)) break;
+        unsigned id=(queued.id>>8)&255;
+        if(!queued.ext || queued.rtr || queued.dlc!=8 || id<1 || id>7 ||
+           queued.id!=(0x180000ffu|(id<<8))) clean=false;
+    }
+    if(rd(0x60)&1) clean=false;
     int64_t begin=esp_timer_get_time();
+    r->values[2]=begin-trigger;
     wr(0x69,3);
     while(rd(0x69)&2) if(esp_timer_get_time()-begin>=2000){wr(0x69,0);return false;}
     if(rd(0x6c)!=7) return false;
     frame_t f={0};
     while(esp_timer_get_time()-begin<5000){
         if(!poll_a(&f)) continue;
+        // Type 24 streaming reports can interleave with the Type 2 response.
+        unsigned id=(f.id>>8)&255;
+        if(f.ext && !f.rtr && f.dlc==8 && id>=1 && id<=7 &&
+           f.id==(0x180000ffu|(id<<8))) continue;
         r->rx_us=esp_timer_get_time()-begin;
-        return f.ext && !f.rtr && f.dlc==8 && f.id==0x020006ffu &&
+        return clean && f.ext && !f.rtr && f.dlc==8 && f.id==0x020006ffu &&
                !word(0x34) && r->rx_us<5000;
     }
     return false;
 }
-static void observe_j6(log_item_t *r,int64_t start,bool check_stop){
+#if defined(B601_PC_FEEDBACK) && defined(B601_TIMEOUT_REPAIR)
+#define J6_GUARD 1
+#include "j6_info.h"
+
+// One bounded read. Never switch protocols, set a limit or retry on another ID.
+static void read_j6_info(log_item_t *r, int64_t requested_us) {
+    r->channel='#';
+    r->nb=J6_INFO_COMMAND-1;
+    log_item_t ids={0};
+    if(esp_timer_get_time()-requested_us>=15000) return;
+    batch(&ids,0);
+    if(ids.na!=7 || esp_timer_get_time()-requested_us>=15000) return;
+    const uint16_t keys[]={0x700b,0x7019,0x701b};
+    for(unsigned i=0;i<3;i++){
+        if(!j6_register(keys[i],&r->values[i],&r->us[i],requested_us)) return;
+    }
+    if((rd(0x60)&1) || (rd(0x69)&2) || word(0x70)!=256 || word(0x34)) return;
+    uint8_t wire[18]={0x25,0},check[16];
+    j6_version_object(wire+2);
+    spi_transaction_t tx={.length=144,.tx_buffer=wire};
+    if(spi_device_polling_transmit(mcp,&tx)!=ESP_OK) return;
+    burst(0x500,check,16);
+    if(memcmp(wire+2,check,16) || (rd(0x60)&1) || (rd(2)>>5)!=6) return;
+    int64_t begin=esp_timer_get_time();
+    if(begin-requested_us>=15000) return;
+    wr(0x69,3);
+    while(rd(0x69)&2) if(esp_timer_get_time()-begin>=2500){wr(0x69,0);return;}
+    r->status=rd(0x6c);
+    if(r->status!=7) return;
+    frame_t f={0};
+    while(esp_timer_get_time()-begin<2500){
+        if(!poll_a(&f)) continue;
+        r->poll_hz=esp_timer_get_time()-requested_us;
+        r->loss=word(0x34);
+        r->values[3]=f.id;
+        memcpy(r->values+4,f.data,8);
+        r->values[6]=ready_us-begin;
+        if(f.ext && !f.rtr && f.dlc==8 && !r->loss && !(rd(0x60)&1) &&
+           r->poll_hz<15000 && r->values[6]<2500 && j6_version_reply(f.id,f.data)) r->na=1;
+        return;
+    }
+}
+// The supervisor can stop a stalled observer between SPI transactions.
+// It never writes motion frames and does not claim coverage of a wedged SPI bus.
+static SemaphoreHandle_t guard_lock;
+static TaskHandle_t guard_task;
+static esp_timer_handle_t guard_timer;
+static struct {
+    int64_t tick_us, beat_us, end_us;
+    unsigned reason;
+    bool active, ack, tracking, takeover;
+    shadow_window_t rx;
+    log_item_t reply;
+} guard;
+
+static void guard_wake(void *unused){
+    (void)unused;
+    xTaskNotifyGive(guard_task);
+}
+static void guard_watch(void *unused){
+    (void)unused;
+    for(;;){
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        xSemaphoreTake(guard_lock,portMAX_DELAY);
+        if(guard.active && !guard.reason){
+            int64_t deadline=guard.tick_us+15000;
+            unsigned reason=2; // stalled observer
+            if(guard.beat_us+50000<deadline){deadline=guard.beat_us+50000;reason=1;}
+            if(guard.end_us<deadline){deadline=guard.end_us;reason=3;}
+            int64_t now=esp_timer_get_time();
+            if(now>=deadline){
+                guard.reason=reason;
+                guard.ack=disable_j6_reset(&guard.reply,deadline);
+            }else if(guard.tracking && now-guard.tick_us>=7500 && deadline-now>500){
+                // A missed observer cycle can leave >7 reports queued before
+                // the 15 ms trip. Take over RX without renewing either lease.
+                frame_t f={0};
+                if(poll_a(&f)){
+                    guard.takeover=true;
+                    if(!f.ext || f.rtr || f.dlc!=8 ||
+                       !shadow_sample(&guard.rx,f.id,f.data,now) || word(0x34)){
+                        guard.reason=4;
+                        disable_j6_reset(&guard.reply,now);
+                        guard.ack=false;
+                    }
+                }
+            }
+        }
+        xSemaphoreGive(guard_lock);
+    }
+}
+static void guard_init(void){
+    guard_lock=xSemaphoreCreateMutex();
+    if(!guard_lock || xTaskCreatePinnedToCore(guard_watch,"j6_guard",4096,NULL,10,&guard_task,0)!=pdPASS) abort();
+    const esp_timer_create_args_t cfg={.callback=guard_wake,.name="j6_guard",.skip_unhandled_events=true};
+    ESP_ERROR_CHECK(esp_timer_create(&cfg,&guard_timer));
+}
+static void guard_begin(int64_t start){
+    xSemaphoreTake(guard_lock,portMAX_DELAY);
+    memset(&guard,0,sizeof(guard));
+    guard.tick_us=esp_timer_get_time();
+    guard.beat_us=start;
+    guard.end_us=start+500000;
+    guard.active=true;
+    xSemaphoreGive(guard_lock);
+    ESP_ERROR_CHECK(esp_timer_start_periodic(guard_timer,500));
+}
+static bool guarded_poll(frame_t *f,bool *ready){
+    xSemaphoreTake(guard_lock,portMAX_DELAY);
+    bool ok=!guard.reason && !guard.takeover;
+    *ready=ok && poll_a(f);
+    xSemaphoreGive(guard_lock);
+    return ok;
+}
+static bool guard_refresh(int64_t tick,int64_t beat){
+    xSemaphoreTake(guard_lock,portMAX_DELAY);
+    int64_t now=esp_timer_get_time();
+    bool ok=!guard.reason && !guard.takeover && now-guard.tick_us<15000 && now-guard.beat_us<50000 &&
+            now<guard.end_us && !word(0x34);
+    if(ok){guard.tick_us=tick;guard.beat_us=beat;guard.tracking=true;}
+    xSemaphoreGive(guard_lock);
+    return ok;
+}
+static bool guard_finish(log_item_t *r){
+    ESP_ERROR_CHECK(esp_timer_stop(guard_timer));
+    xSemaphoreTake(guard_lock,portMAX_DELAY);
+    guard.active=false;
+    unsigned reason=guard.reason;
+    if(reason){
+        r->status=reason==3?J6_EXPIRED:J6_STALE;
+        r->values[2]=guard.reply.values[2];
+        r->values[3]=reason;
+        r->values[4]=reason==2?15000:reason==1?50000:500000;
+        r->rx_us=guard.reply.rx_us;
+        r->a=guard.ack;
+    }
+    xSemaphoreGive(guard_lock);
+    return reason!=0;
+}
+#endif
+static void observe_j6(log_item_t *r,int64_t start,bool check_stop,bool stall){
+    bool supervised=false;
+    (void)stall;
     shadow_window_t w={0};
     r->channel=check_stop?'K':'J';
     r->status=J6_FAULT;
@@ -589,25 +838,36 @@ static void observe_j6(log_item_t *r,int64_t start,bool check_stop){
     r->values[0]=(uint32_t)(cap_nm*1000.f);
     w.input.identity_ok=true;
     w.input.heartbeat_us=start;
+    int64_t trigger=0;
     unsigned last=0;
     for(unsigned k=1;k<=7;k++){
         last=k;
         if(!toggle_report(k,true)) goto cleanup;
     }
+#ifdef J6_GUARD
+    if(check_stop){guard_begin(start);supervised=true;}
+#endif
     int64_t next=esp_timer_get_time()+10000, prev=0;
     for(;;){
         int64_t now=esp_timer_get_time();
-        if(now-start>=500000){r->status=J6_EXPIRED;break;}
-        if(now-w.input.heartbeat_us>=50000){r->status=J6_STALE;break;}
+        if(now-start>=500000){trigger=start+500000;r->status=J6_EXPIRED;break;}
+        if(now-w.input.heartbeat_us>=50000){trigger=w.input.heartbeat_us+50000;r->values[3]=1;r->status=J6_STALE;break;}
         verify_command_t cmd;
         if(xQueueReceive(commands,&cmd,0)){
-            if(cmd.code!=6){r->status=J6_STOP;break;}
+            if(cmd.code!=6){trigger=cmd.received_us;r->status=cmd.code==7?J6_STOP:J6_FAULT;break;}
             if(cmd.received_us<w.input.heartbeat_us || cmd.received_us-w.input.heartbeat_us>=50000)
                 {r->status=J6_STALE;break;}
             w.input.heartbeat_us=cmd.received_us;
         }
         frame_t f={0};
-        if(poll_a(&f)){
+        bool ready=false;
+#ifdef J6_GUARD
+        if(supervised){
+            if(!guarded_poll(&f,&ready)) break;
+        }else
+#endif
+        ready=poll_a(&f);
+        if(ready){
             if(!f.ext || f.rtr || f.dlc!=8){r->devid=1;break;}
             unsigned ax=(f.id>>8)&255;
             if((f.id&0xffff00ff)==0x020000ff && ax>=1 && ax<=7) continue;
@@ -624,7 +884,13 @@ static void observe_j6(log_item_t *r,int64_t start,bool check_stop){
         now=esp_timer_get_time();
         if(now>=next){
             if(now-next>=5000){r->devid=3;r->wait_us=now-next;break;}
-            if(word(0x34)){r->devid=4;break;}
+            if(!supervised && word(0x34)){r->devid=4;break;}
+            if(now-w.input.heartbeat_us>=50000){
+                trigger=w.input.heartbeat_us+50000;
+                r->values[3]=1;
+                r->status=J6_STALE;
+                break;
+            }
             j6_state_t state=shadow_step(&w,now);
             if(state!=J6_TRACK){r->status=state;break;}
             float effort_nm;
@@ -635,10 +901,29 @@ static void observe_j6(log_item_t *r,int64_t start,bool check_stop){
             prev=now;
             next+=5000;
             r->na++;
+#ifdef J6_GUARD
+            if(supervised){
+                if(!guard_refresh(now,w.input.heartbeat_us)) break;
+                if(stall && r->na==4){
+                    vTaskDelay(4);
+                    r->values[5]=esp_timer_get_time()-now;
+                    break;
+                }
+            }
+#endif
         }
     }
 cleanup:
     r->poll_hz=esp_timer_get_time()-start;
+    bool already_sent=false;
+#ifdef J6_GUARD
+    if(supervised) already_sent=guard_finish(r);
+#endif
+    if(check_stop && last && !already_sent){
+        if(!trigger) trigger=esp_timer_get_time();
+        r->values[4]=trigger-w.input.heartbeat_us;
+        r->a=disable_j6_reset(r,trigger);
+    }
     r->b=true;
     for(unsigned k=1;k<=last;k++){
         bool off=false;
@@ -651,10 +936,7 @@ cleanup:
         if(poll_a(&f) && esp_timer_get_time()>end-100000) r->b=false;
     }
     if(word(0x34)) r->b=false;
-    // The quiet interval excludes telemetry ACKs. This measures protocol
-    // acknowledgement only, never a real-time stop of a moving joint.
-    if(check_stop && r->b && r->na && (r->status==J6_STOP || r->status==J6_EXPIRED))
-        r->a=disable_j6_reset(r);
+
 }
 #endif
 
@@ -671,13 +953,38 @@ static void usb_irq(void *arg) {
     usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
     unsigned n=usb_serial_jtag_ll_read_rxfifo(input,sizeof(input));
 #ifdef B601_VERIFY
-#ifndef B601_TIMEOUT_REPAIR
-    if(n==12 && !memcmp(input,"J6-SPEED-001",12)){queue_verify(10);return;}
+#if !defined(B601_TIMEOUT_REPAIR) || defined(B601_PC_FEEDBACK)
+    if(n==12 && !memcmp(input,"S7RQ",4) && (input[4]^input[5])==255 &&
+       (input[4]==11 || (input[4]>=32 && input[4]<152)) &&
+       crc16(input,10)==(input[10]|(input[11]<<8))){
+        verify_command_t cmd={.received_us=esp_timer_get_time(),.code=input[4]};
+        memcpy(&cmd.request_id,input+6,4);
+        if(cmd.request_id) xQueueSendFromISR(commands,&cmd,NULL);
+        return;
+    }
+#if !defined(B601_PC_FEEDBACK) || defined(B601_TIMEOUT_REPAIR)
+#ifdef J6_GUARD
+    if(n==8 && !memcmp(input,"J6LP",4) && input[4]>=1 && input[4]<=6 &&
+       (input[4]^input[5])==255 && crc16(input,6)==(input[6]|(input[7]<<8))){
+        verify_command_t cmd={.received_us=esp_timer_get_time(),.code=13,.request_id=input[4]};
+        xQueueSendFromISR(commands,&cmd,NULL);
+        return;
+    }
+    if(n==12 && !memcmp(input,"J6-STALL-CHK",12)){queue_verify(12);return;}
+#endif
     if(n==12 && !memcmp(input,"J6-STOP-TEST",12)){queue_verify(9);return;}
+#endif
+#ifndef B601_PC_FEEDBACK
+    if(n==12 && !memcmp(input,"J6-SPEED-001",12)){queue_verify(10);return;}
     if(n==12 && !memcmp(input,"J6-SHADOW-V1",12)){queue_verify(8);return;}
 #endif
+#endif
     // Read-only batch request: magic, opcode, complement, nonzero host sequence, CRC.
-    if(n==12 && !memcmp(input,"BRQ2",4) && input[4]>=1 && input[4]<=4 &&
+    if(n==12 && !memcmp(input,"BRQ2",4) && ((input[4]>=1 && input[4]<=4)
+#ifdef J6_GUARD
+       || input[4]==J6_INFO_COMMAND
+#endif
+       ) &&
        (input[4]^input[5])==255 && crc16(input,10)==(input[10]|(input[11]<<8))){
         verify_command_t cmd={.received_us=esp_timer_get_time(),.code=input[4]};
         memcpy(&cmd.request_id,input+6,4);
@@ -744,6 +1051,10 @@ static void send_text(const char *line, int len) {
     int64_t deadline=esp_timer_get_time()+3000;
 #ifdef B601_VERIFY
     const int64_t hard_us=deadline+9000;
+    // PHY6 is one complete short packet. Retry FIFO readiness on the USB
+    // service core only, never retry after enqueue or alter CAN deadlines.
+    const bool phy6 = len==63 && !memcmp(line,"P6B",3);
+    if (phy6) deadline=hard_us;
 #endif
     while (len>0) {
         int n=len>63?63:len;
@@ -816,6 +1127,18 @@ static void usb_service(void *arg) {
             len+=snprintf(line+len,sizeof(line)-len," %u %u",(unsigned)item.wait_us,(unsigned)item.rx_us);
             line[len++]='\n';
 #ifdef B601_VERIFY
+        }else if(item.channel=='S'){
+            uint8_t out[63]={'S','7','R',item.status};
+            memcpy(out+4,&item.request_id,4);
+            memcpy(out+8,&item.na,4);
+            out[12]=item.a+2*item.b;
+            if(item.status) memcpy(out+13,item.values,28);
+            if(item.status) memcpy(out+41,item.us,20);
+            else memcpy(out+13,&item.poll_hz,4);
+            uint16_t sum=crc16(out,61);
+            memcpy(out+61,&sum,2);
+            send_text((const char*)out,sizeof(out));
+            continue;
         }else if(item.channel=='v'){
             // One short USB transfer per sample. p(CA) = 1 - p(rest) - p(CV).
             uint8_t out[63]={'P','6','B',item.na,item.values[6]};
@@ -835,10 +1158,18 @@ static void usb_service(void *arg) {
         }else if(item.channel=='V'){
             len=snprintf(line,sizeof(line),"VEND %u %u %u\n",(unsigned)item.na,(unsigned)item.b,(unsigned)item.poll_hz);
         }else if(item.channel=='K'){
+#ifdef B601_PC_FEEDBACK
+            len=snprintf(line,sizeof(line),"J6ACK6 %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+                item.status,(unsigned)item.na,(unsigned)item.nb,(unsigned)item.poll_hz,
+                (unsigned)item.max_gap_us,(unsigned)item.b,(unsigned)item.a,
+                (unsigned)item.rx_us,(unsigned)item.values[0],(unsigned)item.values[1],
+                (unsigned)item.values[2],(unsigned)item.values[3],(unsigned)item.values[4],(unsigned)item.values[5]);
+#else
             len=snprintf(line,sizeof(line),"J6ACK %u %u %u %u %u %u %u %u %u %u\n",
                 item.status,(unsigned)item.na,(unsigned)item.nb,(unsigned)item.poll_hz,
                 (unsigned)item.max_gap_us,(unsigned)item.b,(unsigned)item.a,
                 (unsigned)item.rx_us,(unsigned)item.values[0],(unsigned)item.values[1]);
+#endif
         }else if(item.channel=='J'){
             if(item.status==J6_FAULT){
                 len=snprintf(line,sizeof(line),"J6OBS FAULT code=%u id=%08x gap_us=%u data=",
@@ -869,10 +1200,16 @@ static void usb_service(void *arg) {
         } else {
             len=snprintf(line,sizeof(line),"CPU=%dMHz usb_drops=%lu reply_drops=%lu text_timeouts=%lu FD_ID=%08" PRIx32 " CON=%08" PRIx32 " NBT=%08" PRIx32 " "
 #ifdef B601_VERIFY
-#ifdef B601_TIMEOUT_REPAIR
+#if defined(B601_TIMEOUT_REPAIR) && defined(B601_PC_FEEDBACK)
+               "PCFB8 J6INFO J6LP ACK6 TMO6000 SYNC7 BIN2 B601 VERIFY1 LOCKED 1000000 A=%s rxA=%" PRIu32
+#elif defined(B601_TIMEOUT_REPAIR)
                "TMO6000 B601 VERIFY1 LOCKED 1000000 A=%s rxA=%" PRIu32
 #else
-               "PHY6 IMM2 IMB6 AKF6 FILT6 SPD6 ACK4 J6OBS BIN2 B601 VERIFY1 LOCKED 1000000 A=%s rxA=%" PRIu32
+#ifdef B601_PC_FEEDBACK
+               "PCFB1 SYNC7 BIN2 B601 VERIFY1 LOCKED 1000000 A=%s rxA=%" PRIu32
+#else
+               "SYNC7 PHY6 IMM2 IMB6 AKF6 FILT6 SPD6 ACK4 J6OBS BIN2 B601 VERIFY1 LOCKED 1000000 A=%s rxA=%" PRIu32
+#endif
 #endif
 #else
                "B601 MIRROR1 LISTEN 1000000 A=%s rxA=%" PRIu32
@@ -900,6 +1237,9 @@ void app_main(void) {
     commands=xQueueCreate(1,1);
 #endif
     if (!commands) abort();
+#ifdef J6_GUARD
+    guard_init();
+#endif
     bool passed=false;
 #ifndef B601_VERIFY
     uint32_t tried=0;
@@ -928,7 +1268,8 @@ void app_main(void) {
 #ifdef B601_TIMEOUT_REPAIR
             static bool blocked=false;
             static uint8_t attempted=0;
-            if(axis>=17 && axis<=23 && a && verified && !blocked){
+            if(axis>=17 && axis<=23 && a && passed && verified && !blocked &&
+               esp_timer_get_time()-item.received_us<50000){
                 unsigned id=axis-16;
                 verified=false;
                 bool ok=!(attempted&(1u<<id)) && locked_timeout(id);
@@ -946,24 +1287,49 @@ void app_main(void) {
                 xQueueSend(logs,&report,0);
             } else
 #endif
-#ifndef B601_TIMEOUT_REPAIR
-            if((axis==8 || axis==9 || axis==10) && a && verified && passed){
+#if !defined(B601_TIMEOUT_REPAIR) || defined(B601_PC_FEEDBACK)
+            if(axis>=32 && axis<152 && sync_token && sync_token==item.request_id){
+                unsigned offset=(axis-32)*3;
+                if(offset<sync_count){
+                    report.channel='S';
+                    report.status=axis;
+                    report.request_id=sync_token;
+                    report.na=sync_count;
+                    report.a=report.b=true;
+                    uint8_t page[48]={0};
+                    unsigned n=sync_count-offset;
+                    memcpy(page,sync_rows[offset],16*(n<3?n:3));
+                    memcpy(report.values,page,28);
+                    memcpy(report.us,page+28,20);
+                    xQueueSend(logs,&report,0);
+                }
+            } else if((axis==8 || axis==9 || axis==10 || axis==11 || axis==12) && a && verified && passed){
                 verified=passed=false;
-                if(axis==10) speed_window(&report,item.received_us);
-                else observe_j6(&report,item.received_us,axis==9);
+                if(axis==11) sync_window(&report,item);
+                else if(axis==10) speed_window(&report,item.received_us);
+                else observe_j6(&report,item.received_us,axis==9 || axis==12,axis==12);
                 wr(3,3);
                 a=mode_a(4);
                 if(a){wr(2,0);wr(0x68,0);a=mode_a(3);}
                 if(!a || !report.b){a=false;report.b=false;}
-                if(axis==9 && !report.a) a=false;
+                if((axis==9 || axis==12) && !report.a) a=false;
+                if(axis==11 && report.a && report.b) sync_token=item.request_id;
                 xQueueSend(logs,&report,0);
             } else
 #endif
             if(axis==5){
                 dry_run(&report,item.received_us);
                 xQueueSend(logs,&report,0);
-            } else if(a && (axis==0 || (axis==1 && passed) || (axis>=2 && axis<=4 && verified))){
-                if(axis==0) probe_a(1,true,&report);
+            } else if(a && (axis==0 || (axis==13 && passed) || (axis==1 && passed) || (axis>=2 && axis<=4 && verified)
+#ifdef J6_GUARD
+                       || (axis==J6_INFO_COMMAND && passed && verified && item.request_id)
+#endif
+            )){
+                if(axis==0) probe_a(1,true,&report,0);
+                else if(axis==13) probe_a(6,true,&report,item.request_id);
+#ifdef J6_GUARD
+                else if(axis==J6_INFO_COMMAND) read_j6_info(&report,item.received_us);
+#endif
                 else batch(&report,axis-1);
                 report.completed_us=esp_timer_get_time();
                 report.request_id=item.request_id;
@@ -971,7 +1337,10 @@ void app_main(void) {
                 a=mode_a(4);
                 if(a){wr(2,0);wr(0x68,0);a=mode_a(3);}
                 if(!a) report.na=0;
-                if(!axis){passed=report.b && a;verified=false;}
+                if(!axis || axis==13){passed=report.b && a;verified=false;}
+#ifdef J6_GUARD
+                else if(axis==J6_INFO_COMMAND) verified=passed=false;
+#endif
                 else verified=a && report.na==7;
                 xQueueSend(logs,&report,0);
             }
@@ -982,7 +1351,7 @@ void app_main(void) {
             log_item_t report={0};
             static bool verified=false;
             if(axis>=2 && !verified) continue;
-            if(!axis) probe_a(1,true,&report);
+            if(!axis) probe_a(1,true,&report,0);
             else if(axis==1) batch(&report,0);
             else active_window(&report,1);
             wr(3,3);

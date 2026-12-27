@@ -1,0 +1,7 @@
+# Record actual commissioning data under the ignored logs/ tree.
+*.csv
+*.json
+!trace.example.csv
+!plan.example.json
+!step-plan.example.json
+!step-trace.example.csv

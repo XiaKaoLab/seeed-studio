@@ -1,4 +1,5 @@
-# Created on 2026-12-18
+# Verify commissioning gates and fail-closed jog rollback.
+# Created on 2026-12-19, updated 2026-12-25
 # @author: https://github.com/Linmoqian
 """Unit tests for Stage 2 cold-start commissioning, calibration persistence, and exit gates."""
 
@@ -46,7 +47,7 @@ def test_stage2_full_commissioning_workflow_and_persistence(tmp_path):
             ctrl.set_zero(cid)
 
         # Gate 5: Rehearse E-STOP interlock
-        ctrl.emergency_stop(reason="Stage 2 联锁演练")
+        ctrl.emergency_stop()  # Explicit manual rehearsal, not an automatic trip.
 
         final = ctrl.get_commissioning_status()
         assert final["passed_count"] == 5
@@ -127,10 +128,17 @@ def test_jog_interlocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenari
                 ctrl.bus.inject_fault(2,"undervoltage")
             else:
                 monkeypatch.setattr(ctrl.bus,"exchange_batch",lambda *args,**kw: BatchReplies())
-            for _ in range(3):
-                ctrl._step_once(time.perf_counter(), .005)
+            base = time.perf_counter()
+            for k in range(22 if scenario == "missed" else 3):  # 105 ms of silence
+                ctrl._step_once(base + k * .005, .005)
         assert ctrl.estop_active and ctrl.mode.value=="IDLE"
-        assert all(j.motor_mode=="RESET" for j in ctrl.joints)
+        assert all(vm.mode.name == "RESET" for vm in ctrl.bus.motors.values())
+        if scenario == "enable_timeout":
+            # All acknowledgements were suppressed, including the rollback.
+            assert all(j.motor_mode == "UNKNOWN" for j in ctrl.joints)
+            assert not ctrl.calibration.interlocks_verified
+        else:
+            assert all(j.motor_mode == "RESET" for j in ctrl.joints)
     finally:
         ctrl.stop()
 
@@ -143,5 +151,57 @@ def test_jog_rejects_unverified_transport_before_tx(tmp_path: Path, monkeypatch:
             patch.setattr(ctrl, "bus", object())
             with pytest.raises(PermissionError):
                 ctrl.safe_single_axis_jog(6, .5)
+    finally:
+        ctrl.stop()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_j6_quantized_effort_budget(sign: int) -> None:
+    from b601_studio.backend.config import B601_RS_JOINTS
+    from b601_studio.backend.protocol.robstride import encode_mit_frame
+    from b601_studio.backend.safety import SafetyGuard
+
+    guard = SafetyGuard()
+    spec = B601_RS_JOINTS[5]
+    assert guard.max_torque_for(spec) == 7.
+    frame = encode_mit_frame(6, spec.motor_model, 0., kp=10., kd=1., torque=sign*6.)
+    assert guard.jog_effort_allowed(spec, frame, 0., 0.)
+    assert not guard.jog_effort_allowed(spec, frame, -sign*.08, -sign*.4)
+    assert not guard.jog_effort_allowed(spec, frame, float("nan"), 0.)
+
+
+def test_j6_disconnect_latches_stop(tmp_path: Path) -> None:
+    import time
+    ctrl = B601Controller(logs_dir=tmp_path, calibration_path=tmp_path / "cal.json")
+    try:
+        ctrl.disable_all()
+        ctrl.safe_single_axis_jog(6, .5)
+        ctrl._step_once(time.perf_counter(), .005)
+        ctrl.bus.disconnect()
+        ctrl._step_once(time.perf_counter(), .005)
+        assert ctrl.estop_active and ctrl.mode.value == "IDLE" and ctrl._jog_axis is None
+        assert "unconfirmed" in ctrl.safety.last_trip_reason
+    finally:
+        ctrl.stop()
+
+@pytest.mark.parametrize("delta_deg", [1, -1, 5, -5, 10, -10])
+def test_j6_virtual_presets(tmp_path: Path, delta_deg: int) -> None:
+    import time
+    ctrl = B601Controller(logs_dir=tmp_path, calibration_path=tmp_path / "cal.json")
+    try:
+        ctrl.disable_all()
+        motor = ctrl.bus.motors[6]
+        motor.position = 0.016452
+        ctrl.disable_all()
+        initial_rad = motor.position
+        ctrl.safe_single_axis_jog(6, delta_deg)
+        for _ in range(100):
+            ctrl._step_once(time.perf_counter(), .005)
+            assert all(j.motor_mode == "RESET" for j in ctrl.joints if j.can_id != 6)
+        assert (motor.position - initial_rad) * delta_deg > 0
+        ctrl._jog_until_s = 0
+        ctrl._step_once(time.perf_counter(), .005)
+        assert not ctrl.estop_active and ctrl.mode.value == "IDLE"
+        assert all(j.motor_mode == "RESET" for j in ctrl.joints)
     finally:
         ctrl.stop()

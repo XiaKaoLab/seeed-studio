@@ -1,6 +1,8 @@
 // Optional CPython entry point for the same v3 policy kernels.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
+#[path = "bin2.rs"]
+mod bin2;
 use super::RffModel128;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -56,5 +58,6 @@ impl Tracking {
 fn _b601_tracking(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<super::feedback::FeedbackV1>()?;
     m.add_class::<super::multibody::MultibodyV1>()?;
+    m.add_class::<bin2::Bin2>()?;
     m.add_class::<Tracking>()
 }

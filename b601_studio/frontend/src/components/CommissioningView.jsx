@@ -1,5 +1,5 @@
 // Stage 2 single-axis virtual rehearsal and calibration status.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 import { useCallback, useEffect, useState } from "react";
 import { apiGet, apiPost } from "../api.js";
@@ -8,6 +8,7 @@ import { IconRadio, IconRefresh, IconShield, IconTarget } from "./Icons.jsx";
 export default function CommissioningView({ telemetry, onToast }) {
   const [report, setReport] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [stepDeg, setStepDeg] = useState(1);
 
   const refresh = useCallback(async () => {
     try {
@@ -19,8 +20,9 @@ export default function CommissioningView({ telemetry, onToast }) {
   }, [onToast]);
 
   useEffect(() => {
+    setReport(null);
     refresh();
-  }, [refresh]);
+  }, [refresh, telemetry?.bus?.backend, telemetry?.estop]);
 
   async function handleScan() {
     setBusy(true);
@@ -102,6 +104,10 @@ export default function CommissioningView({ telemetry, onToast }) {
       {/* Stage 2 Gate Chips + Toolbar */}
       <div className="comm-bar">
         <div className="comm-gates">
+          <span className="status-pill mono warn"
+            title="CAN 的 RESET 状态无法证明机械停稳或独立切断驱动。实机须由外部记录仪验证停机和复位。">
+            {report?.evidence_scope === "simulation" ? "仿真演练" : "独立停机未验证"}
+          </span>
           {(report?.gates ?? []).map((g) => (
             <span
               key={g.id}
@@ -159,14 +165,25 @@ export default function CommissioningView({ telemetry, onToast }) {
               <th>轴 / 型号</th>
               <th>UUID</th>
               <th>超时</th>
-              <th>仿真点动 · 500 ms</th>
+              <th>
+                <label>仿真点动 · 500 ms{" "}
+                  <select className="mono" aria-label="旋转关节点动幅度" value={stepDeg}
+                    disabled={busy || !report?.jog_preview}
+                    onChange={(e) => setStepDeg(Number(e.target.value))}>
+                    <option value={1}>小幅 1°</option>
+                    <option value={5}>中幅 5°</option>
+                    <option value={10}>大幅 10°</option>
+                  </select>
+                </label>
+              </th>
               <th>转向核对</th>
               <th>机械设零</th>
             </tr>
           </thead>
           <tbody>
             {(report?.joints ?? []).map((jc) => {
-              const mode = jointModes.get(jc.can_id) ?? "RESET";
+              const mode = jointModes.get(jc.can_id) ?? "UNKNOWN";
+              const step = jc.can_id === 7 ? 0.5 : stepDeg;
               const tmoOk = jc.can_timeout_ms > 0 && jc.can_timeout_ms <= 500;
               return (
                 <tr key={jc.can_id}>
@@ -184,17 +201,17 @@ export default function CommissioningView({ telemetry, onToast }) {
                         type="button"
                         className="btn btn-subtle btn-xs"
                         disabled={busy || !report?.jog_preview}
-                        onClick={() => handleJog(jc.can_id, -0.5)}
+                        onClick={() => handleJog(jc.can_id, -step)}
                       >
-                        -0.5{jc.can_id === 7 ? "%" : "°"}
+                        -{step}{jc.can_id === 7 ? "%" : "°"}
                       </button>
                       <button
                         type="button"
                         className="btn btn-subtle btn-xs"
                         disabled={busy || !report?.jog_preview}
-                        onClick={() => handleJog(jc.can_id, 0.5)}
+                        onClick={() => handleJog(jc.can_id, step)}
                       >
-                        +0.5{jc.can_id === 7 ? "%" : "°"}
+                        +{step}{jc.can_id === 7 ? "%" : "°"}
                       </button>
                     </div>
                   </td>

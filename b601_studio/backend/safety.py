@@ -1,15 +1,15 @@
 # Per-axis MIT safety filtering and runtime interlocks.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Runtime Safety Interlocks, Soft Limits, Slew-Rate Limiting, and CAN Watchdog.
 
 Enforces the B601-RS Balanced-Strict safety specification defined in AGENTS.md:
   - SAFE_DEBUG (default): 50% torque limit (RS-06 <= 18 Nm, RS-00 <= 7 Nm), 1.5 rad/s max speed, 60% Kp
   - FULL_POWER (explicit unlock): 100% rated torque (36/14 Nm), 4.0 rad/s max speed, 100% Kp
-  - 3-degree soft-limit inset on every revolute joint
-  - Thermal warning >= 65 C, automatic E-STOP trip >= 75 C
+  - Soft limits follow the URDF mechanical limits
+  - Automatic E-STOP trip >= 75 C
   - Any single-motor fault immediately trips full-arm E-STOP
-  - CAN Watchdog: >= 3 consecutive missed replies or > 50 ms silence trips E-STOP
+  - CAN Watchdog: > 50 ms silence trips E-STOP
   - SET_ZERO_POSITION blocked unless motor is in RESET (disabled) state
 """
 
@@ -27,13 +27,11 @@ from .config import (
     COLLISION_THRESH_RS06_NM,
     DEFAULT_TABLE_Z_MIN_M,
     JointSpec,
-    SOFT_LIMIT_MARGIN_RAD,
     TEMP_TRIP_C,
-    TEMP_WARN_C,
-    WATCHDOG_MAX_MISSED,
     WATCHDOG_TIMEOUT_S,
 )
 from .protocol import MODEL_LIMITS
+from .protocol.robstride import CanFrame, decode_mit_frame
 
 
 class SafetyProfile(str, Enum):
@@ -95,7 +93,6 @@ class SafetyGuard:
         self._bounds: dict[int, tuple[JointSpec, ProfileLimits, float, float, float, float, float]] = {}
         self.last_trip_reason: str | None = None
         self.warnings: list[str] = []
-        self._missed_frames: dict[int, int] = {j.can_id: 0 for j in B601_RS_JOINTS}
         self._last_rx_ts: dict[int, float] = {j.can_id: time.monotonic() for j in B601_RS_JOINTS}
         self._active_since: float | None = None
 
@@ -122,28 +119,28 @@ class SafetyGuard:
         ts = now if now is not None else time.monotonic()
         self._active_since = ts
         self.last_trip_reason = None
-        for cid in self._missed_frames:
-            self._missed_frames[cid] = 0
+        for cid in self._last_rx_ts:
             self._last_rx_ts[cid] = ts
 
     def mark_idle(self) -> None:
         self._active_since = None
-        for cid in self._missed_frames:
-            self._missed_frames[cid] = 0
 
     def soft_limits(self, spec: JointSpec) -> tuple[float, float]:
-        if spec.is_gripper:
-            return (spec.lower, spec.upper)
-        lo = spec.lower + SOFT_LIMIT_MARGIN_RAD
-        hi = spec.upper - SOFT_LIMIT_MARGIN_RAD
-        if lo >= hi:
-            return (spec.lower, spec.upper)
-        return (lo, hi)
+        return (spec.lower, spec.upper)
 
     def max_torque_for(self, spec: JointSpec) -> float:
         if spec.is_gripper:
             return spec.max_effort  # Gripper always force-limited to 3.5 Nm
         return spec.max_effort * self.limits.torque_scale
+
+    def jog_effort_allowed(self, spec: JointSpec, frame: CanFrame,
+                           position_rad: float, velocity_rad_s: float) -> bool:
+        """Check the quantized MIT reference at the last measured motor state only."""
+        cmd = decode_mit_frame(frame, spec.motor_model)
+        effort_nm = (cmd.kp * (cmd.position - position_rad)
+                     + cmd.kd * (cmd.velocity - velocity_rad_s) + cmd.torque)
+        return (self.profile == SafetyProfile.SAFE_DEBUG and cmd.device_id == spec.can_id
+                and math.isfinite(effort_nm) and abs(effort_nm) <= self.max_torque_for(spec))
 
     def max_kp_for(self, spec: JointSpec) -> float:
         base_kp = 180.0 if spec.motor_model == "rs-06" else 60.0
@@ -197,6 +194,20 @@ class SafetyGuard:
                 f"安全锁拦截：ID {can_id} 当前处于 {motor_mode} 运行态，请先失能电机后再执行设零 (Type 6)"
             )
 
+    def feedback_timeout(self, now: float, can_id: int | None = None) -> str | None:
+        """Observe the previous receive deadline without refreshing it."""
+        if self._active_since is None:
+            return None
+        axis = can_id if can_id is not None else min(self._last_rx_ts, key=self._last_rx_ts.__getitem__)
+        last = self._last_rx_ts[axis]
+        if now > last + WATCHDOG_TIMEOUT_S:
+            self.last_trip_reason = (
+                f"CAN 通信超时：ID {axis} 静默 {(now-last)*1000:.1f} ms "
+                f"(> {WATCHDOG_TIMEOUT_S*1000:g} ms)"
+            )
+            return self.last_trip_reason
+        return None
+
     def evaluate_motor_health(
         self,
         can_id: int,
@@ -209,12 +220,6 @@ class SafetyGuard:
         """Evaluate thermal, fault, and CAN watchdog health. Returns trip reason or None."""
         ts = now if now is not None else time.monotonic()
 
-        if received_reply:
-            self._missed_frames[can_id] = 0
-            self._last_rx_ts[can_id] = ts
-        elif is_active:
-            self._missed_frames[can_id] = self._missed_frames.get(can_id, 0) + 1
-
         if faults:
             reason = f"单轴故障联锁：ID {can_id} 触发 {', '.join(faults)}"
             self.last_trip_reason = reason
@@ -226,23 +231,16 @@ class SafetyGuard:
             return reason
 
         if is_active:
-            if self._missed_frames[can_id] >= WATCHDOG_MAX_MISSED:
-                reason = f"CAN 看门狗触发：ID {can_id} 连续丢包 {self._missed_frames[can_id]} 帧"
-                self.last_trip_reason = reason
-                return reason
-            silence_s = ts - self._last_rx_ts.get(can_id, ts)
-            if silence_s > WATCHDOG_TIMEOUT_S:
-                reason = f"CAN 通信超时：ID {can_id} 静默 {silence_s * 1000.0:.1f} ms (> 50 ms)"
-                self.last_trip_reason = reason
+            reason = self.feedback_timeout(ts, can_id)
+            if reason:
                 return reason
 
+        if received_reply:
+            self._last_rx_ts[can_id] = ts
         return None
 
-    def refresh_warnings(self, joint_temps: list[tuple[int, float]]) -> list[str]:
+    def refresh_warnings(self) -> list[str]:
         warns: list[str] = []
-        for can_id, temp in joint_temps:
-            if temp >= TEMP_WARN_C:
-                warns.append(f"ID {can_id} 温度偏高 ({temp:.1f}°C)")
         if self.z_fence_active:
             warns.append(f"触发桌面电子围栏 (Z ≥ {self.table_z_min_m * 1000.0:.0f} mm)")
         self.warnings = warns
@@ -309,19 +307,15 @@ class SafetyGuard:
 
     def status_dict(self) -> dict[str, Any]:
         lim = self.limits
-        max_missed = max(self._missed_frames.values(), default=0)
         return {
             "profile": lim.profile.value,
             "profile_label": lim.label,
             "torque_scale": lim.torque_scale,
             "max_joint_vel": lim.max_joint_vel,
             "kp_scale": lim.kp_scale,
-            "soft_limit_margin_deg": round(math.degrees(SOFT_LIMIT_MARGIN_RAD), 1),
-            "temp_warn_c": TEMP_WARN_C,
             "temp_trip_c": TEMP_TRIP_C,
             "watchdog_timeout_ms": round(WATCHDOG_TIMEOUT_S * 1000.0, 1),
-            "watchdog_ok": max_missed < WATCHDOG_MAX_MISSED and (self.last_trip_reason is None),
-            "max_missed_frames": max_missed,
+            "watchdog_ok": self.last_trip_reason is None,
             "warnings": list(self.warnings),
             "last_trip_reason": self.last_trip_reason,
             "z_fence_enabled": self.z_fence_enabled,

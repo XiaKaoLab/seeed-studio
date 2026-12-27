@@ -1,5 +1,5 @@
 # Route CAN status and fault feedback across two channels.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Dual-Bus Parallel CAN Router for B601-RS (Primary: J1-J3 RS-06, Secondary: J4-J7 RS-00).
 
@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from ..config import B601_RS_JOINTS
-from ..protocol.robstride import CanFrame, unpack_ext_id
+from ..protocol.robstride import CanFrame, CommunicationType, unpack_ext_id
 from .base import BatchReplies, CanTransport
 
 
@@ -65,10 +65,21 @@ class DualCanBus(CanTransport):
         self._route_for(frame).send(frame, periodic=periodic)  # type: ignore[call-arg]
 
     def recv(self, timeout: float = 0.05) -> CanFrame | None:
-        rx = self.primary.recv(timeout=timeout * 0.5)
-        if rx is not None:
-            return rx
-        return self.secondary.recv(timeout=timeout * 0.5)
+        # Drain available traffic on either adapter before spending the
+        # remaining time budget waiting on an empty channel.
+        for wait in ((0.0, timeout * 0.5) if timeout > 0 else (0.0,)):
+            for source in (self.primary, self.secondary):
+                rx = source.recv(timeout=wait)
+                if rx is None:
+                    continue
+                kind, extra, _ = unpack_ext_id(rx.arbitration_id)
+                if kind in (CommunicationType.OPERATION_STATUS, CommunicationType.ACTIVE_REPORT):
+                    belongs_to_primary = (extra & 255) in self.primary_ids
+                    if belongs_to_primary != (source is self.primary):
+                        self.error_count += 1
+                        continue
+                return rx
+        return None
 
     def exchange_batch(
         self,
@@ -125,6 +136,6 @@ class DualCanBus(CanTransport):
             "dual_bus": True,
             "tx_count": sp["tx_count"] + ss["tx_count"],
             "rx_count": sp["rx_count"] + ss["rx_count"],
-            "error_count": sp["error_count"] + ss["error_count"],
+            "error_count": self.error_count + sp["error_count"] + ss["error_count"],
             "last_seq": max(sp["last_seq"], ss["last_seq"]),
         }

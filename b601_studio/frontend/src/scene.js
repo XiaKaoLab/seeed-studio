@@ -1,5 +1,5 @@
 /**
- * Created on 2026-12-18
+ * Created on 2026-12-18, updated 2026-12-25
  * @author: https://github.com/Linmoqian
  * Precision 3D Studio Viewport for Seeed Studio reBot Arm B601-RS.
  * Renders the authentic multi-material URDF hierarchy & official STL meshes,
@@ -11,8 +11,35 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 
 const FINGER_MAX_M = 0.05;
+
+// ContactScene.finger0/1 are 32 × 8 × 30 mm, on the -Y/+Y sides of the TCP.
+// The stock STL ends 18.79 mm behind that centre. A simulation-only shoe
+// connects each tapered tip to its pad without moving the free cube.
+function contactShoe(sign) {
+  const shoe = new THREE.Group();
+  shoe.rotation.z = sign < 0 ? Math.PI : 0;
+  const rubber = new THREE.MeshStandardMaterial({ color: 0x24282a, roughness: 0.86 });
+  const carrier = new THREE.MeshStandardMaterial({ color: 0x475052, metalness: 0.48, roughness: 0.45 });
+  const steel = new THREE.MeshStandardMaterial({ color: 0xa9b1af, metalness: 0.75, roughness: 0.38 });
+  function part(geometry, material, x, y, z) {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, y, z);
+    mesh.castShadow = mesh.receiveShadow = true;
+    shoe.add(mesh);
+    return mesh;
+  }
+  part(new RoundedBoxGeometry(.032, .003, .030, 2, .0006), rubber, 0, .0015, 0);
+  part(new RoundedBoxGeometry(.031, .005, .029, 2, .001), carrier, 0, .0055, 0);
+  part(new RoundedBoxGeometry(.012, .008, .027, 2, .0015), carrier, 0, .006, -.022);
+  for (const x of [-.0095, .0095]) {
+    part(new THREE.CylinderGeometry(.002, .002, .0006, 16), steel, x, .008, 0);
+    part(new THREE.CylinderGeometry(.001, .001, .0003, 6), rubber, x, .0083, 0);
+  }
+  return shoe;
+}
 
 function applyUrdfOrigin(obj, xyz, rpy) {
   obj.position.set(xyz[0], xyz[1], xyz[2]);
@@ -140,7 +167,7 @@ export class B601Viewport {
   }
 
   _buildPbvsObjects() {
-    const cubeGeo = new THREE.BoxGeometry(0.042, 0.042, 0.042);
+    const cubeGeo = new RoundedBoxGeometry(0.042, 0.042, 0.042, 2, 0.0008);
     const cubeMat = new THREE.MeshStandardMaterial({
       color: 0xe85d2a,
       roughness: 0.35,
@@ -151,6 +178,23 @@ export class B601Viewport {
     this.pbvsCube.receiveShadow = true;
     this.pbvsCube.position.set(0.34, -0.10, 0.055);
     this.robotRoot.add(this.pbvsCube);
+
+    // Ambient contact shadow also works on software WebGL without shadow maps.
+    const shadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      uniforms: { lift: { value: 0 } },
+      vertexShader: `varying vec2 p;
+        void main(){p=uv-.5; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+      fragmentShader: `varying vec2 p; uniform float lift;
+        void main(){
+          vec2 d=max(abs(p)-vec2(.19*(1.-lift)),0.);
+          float a=exp(-dot(d,d)*mix(68.,16.,lift));
+          gl_FragColor=vec4(.04,.055,.04,a*mix(.34,.045,lift));
+        }`,
+    }));
+    shadow.visible = false;
+    this.contactShadow = shadow;
+    this.robotRoot.add(shadow);
 
     const ringGeo = new THREE.RingGeometry(0.028, 0.038, 32);
     const ringMat = new THREE.MeshBasicMaterial({
@@ -271,8 +315,7 @@ export class B601Viewport {
     this.transform.addEventListener("change", this.invalidate);
     this.transform.setMode("translate");
     this.transform.setSize(0.62);
-    this.transform.attach(this.ikHandle);
-    this.transform.visible = false;
+    this.transform.detach();
     this.transform.enabled = false;
     this.scene.add(this.transform.getHelper());
 
@@ -324,6 +367,15 @@ export class B601Viewport {
       }
     }
 
+    const wrist = linkGroups.get("link6");
+    if (wrist) {
+      this.contactShoes = [-1, 1].map(sign => {
+        const shoe = contactShoe(sign);
+        shoe.visible = false;
+        wrist.add(shoe);
+        return shoe;
+      });
+    }
     const rootGroup = linkGroups.get(urdfData.root_link);
     if (rootGroup) {
       this.robotRoot.add(rootGroup);
@@ -354,12 +406,11 @@ export class B601Viewport {
 
   updateFromTelemetry(state) {
     if (!state?.joints) return;
-    if (state.mode === "MIRROR") {
-      for (const node of [this.pbvsCube, this.pbvsPlaceRing, this.tcpMarker,
-        this.contactTable, this.zFenceMesh, this.ikHandle]) {
-        if (node) node.visible = false;
-      }
-    }
+    const mirror = state.mode === "MIRROR";
+    const contact = !mirror && state.bus?.virtual && state.pbvs?.contact;
+    this.pbvsCube.visible = this.pbvsPlaceRing.visible = !mirror;
+    this.contactTable.visible = this.contactShadow.visible = !!contact;
+    this.tcpMarker.visible = this.trailLine.visible = !mirror && (!contact || state.mode === "CARTESIAN_IK" || state.mode === "IMPEDANCE");
     // Only visual changes need a draw. CAN counters and timing fields update independently.
     const overlay = [
       state.mode, state.pbvs?.object_xyz_m, state.pbvs?.place_xyz_m,
@@ -386,11 +437,16 @@ export class B601Viewport {
 
     const gripNorm = state.joints[6]?.q_actual ?? 0.5;
     const travel = Math.max(0, Math.min(1, gripNorm)) * FINGER_MAX_M;
-    for (const gName of ["gripper_joint1", "gripper_joint2"]) {
+    for (const [index, gName] of ["gripper_joint2", "gripper_joint1"].entries()) {
       const entry = this.jointNodes.get(gName);
+      const gap = contact?.pad_travel_m?.[index] ?? travel;
       if (entry && entry.type === "prismatic") {
-        const pad = state.pbvs?.contact?.pad_travel_m?.[gName === "gripper_joint1" ? 0 : 1];
-        entry.node.position.copy(entry.axis).multiplyScalar(pad ?? travel);
+        entry.node.position.copy(entry.axis).multiplyScalar(gap);
+      }
+      const shoe = this.contactShoes?.[index];
+      if (shoe) {
+        shoe.visible = !!contact;
+        shoe.position.set(0, index ? gap : -gap, .185);
       }
     }
 
@@ -413,11 +469,16 @@ export class B601Viewport {
     }
 
     if (state.pbvs?.object_xyz_m && this.pbvsCube) {
-      this.contactTable.visible = Boolean(state.pbvs.contact);
       const [ox, oy, oz] = state.pbvs.object_xyz_m;
       this.pbvsCube.position.set(ox, oy, oz);
       const [w, x, y, z] = state.pbvs.contact?.quaternion_wxyz ?? [1, 0, 0, 0];
       this.pbvsCube.quaternion.set(x, y, z, w);
+      if (contact) {
+        const lift = THREE.MathUtils.clamp((oz - .055) / .085, 0, 1);
+        this.contactShadow.position.set(ox, oy, .0341);
+        this.contactShadow.scale.setScalar(.088 + lift * .08);
+        this.contactShadow.material.uniforms.lift.value = lift;
+      }
     }
     if (state.pbvs?.place_xyz_m && this.pbvsPlaceRing) {
       const [px, py] = state.pbvs.place_xyz_m;
@@ -428,7 +489,8 @@ export class B601Viewport {
     if (wantGizmo !== this.ikModeActive) {
       this.ikModeActive = wantGizmo;
       this.ikHandle.visible = wantGizmo;
-      this.transform.visible = wantGizmo;
+      if (wantGizmo) this.transform.attach(this.ikHandle);
+      else this.transform.detach();
       this.transform.enabled = wantGizmo;
     }
     const targetSrc =
@@ -439,12 +501,20 @@ export class B601Viewport {
     }
 
     if (this.zFenceMesh && state.safety) {
-      this.zFenceMesh.visible = Boolean(state.safety.z_fence_enabled);
+      this.zFenceMesh.visible = !mirror && Boolean(state.safety.z_fence_enabled);
       this.zFenceMesh.position.y = (state.safety.table_z_min_mm ?? 40) / 1000;
       const hit = Boolean(state.safety.z_fence_active);
       this.zFenceMesh.material.color.setHex(hit ? 0xc8372d : 0x4c7816);
       this.zFenceMesh.material.opacity = hit ? 0.16 : 0.04;
     }
+  }
+
+  focusGripper() {
+    const tip = this.tcpMarker.getWorldPosition(new THREE.Vector3());
+    this.orbit.target.copy(tip).add(new THREE.Vector3(0, .03, -.035));
+    this.camera.position.copy(this.orbit.target).add(new THREE.Vector3(.35, .09, .115));
+    this.orbit.update();
+    this.needsFrame = true;
   }
 
   resetCamera() {
@@ -474,6 +544,28 @@ export class B601Viewport {
     }
     this.needsFrame = false;
     this.renderer.render(this.scene, this.camera);
+  }
+
+  setCameraPointCloud(positions, colors) {
+    if (!this.cameraCloud) {
+      const geo = new THREE.BufferGeometry();
+      const mat = new THREE.PointsMaterial({ size: 0.009, vertexColors: true, sizeAttenuation: true });
+      this.cameraCloud = new THREE.Points(geo, mat);
+      this.scene.add(this.cameraCloud);
+    }
+    const geo = this.cameraCloud.geometry;
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    geo.computeBoundingSphere();
+    this.cameraCloud.visible = true;
+    this.needsFrame = true;
+  }
+
+  clearCameraPointCloud() {
+    if (this.cameraCloud) {
+      this.cameraCloud.visible = false;
+      this.needsFrame = true;
+    }
   }
 
   dispose() {

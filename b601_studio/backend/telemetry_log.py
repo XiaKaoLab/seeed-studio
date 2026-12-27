@@ -1,4 +1,5 @@
-# Created on 2026-12-18
+# Audit event and blackbox writer with separate queued and persisted snapshots.
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 """Non-blocking Structured Audit Logger & 5-Second 200 Hz Flight Blackbox Recorder.
 
@@ -72,6 +73,8 @@ class StudioTelemetryLogger:
         self._queue: queue.Queue[_WriteJob] = queue.Queue(maxsize=2048)
 
         self.last_blackbox_file: str | None = None
+        self.last_saved_file: str | None = None
+        self.last_failed_file: str | None = None
         self.last_blackbox_reason: str | None = None
         self.total_dumps: int = 0
 
@@ -146,7 +149,7 @@ class StudioTelemetryLogger:
         """Snapshot the last 5 seconds of 200 Hz telemetry and persist asynchronously."""
         with self._lock:
             frames = list(self._ring)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         filename = f"blackbox_{stamp}_{_safe_tag(tag)}.json"
         target_path = self.logs_dir / filename
 
@@ -169,7 +172,9 @@ class StudioTelemetryLogger:
         try:
             self._queue.put_nowait(_WriteJob(kind="blackbox", payload=(target_path, payload)))
         except queue.Full:
-            pass
+            self.last_failed_file = filename
+            self.log_event("CRITICAL", "blackbox_enqueue_failed", {"file": filename})
+            return filename
 
         self.log_event(
             "CRITICAL" if tag != "manual" else "INFO",
@@ -209,6 +214,8 @@ class StudioTelemetryLogger:
             "buffer_seconds": round(buffered / CONTROL_LOOP_HZ, 2),
             "total_dumps": self.total_dumps,
             "last_dump_file": self.last_blackbox_file,
+            "last_saved_file": self.last_saved_file,
+            "last_failed_file": self.last_failed_file,
             "last_dump_reason": self.last_blackbox_reason,
         }
 
@@ -275,8 +282,18 @@ class StudioTelemetryLogger:
                 elif job.kind == "blackbox":
                     target_path, payload = job.payload
                     payload["frames"] = [self._format_frame(row) for row in payload["frames"]]
-                    with target_path.open("w", encoding="utf-8") as fh:
-                        json.dump(payload, fh, ensure_ascii=False)
+                    staging = target_path.with_suffix(".part")
+                    try:
+                        with staging.open("w", encoding="utf-8") as fh:
+                            json.dump(payload, fh, ensure_ascii=False, allow_nan=False)
+                        staging.replace(target_path)
+                    except Exception as exc:
+                        self.last_failed_file = target_path.name
+                        self.log_event("CRITICAL", "blackbox_write_failed",
+                                       {"file": target_path.name, "error": type(exc).__name__})
+                        staging.unlink(missing_ok=True)
+                        continue
+                    self.last_saved_file = target_path.name
                     self._prune_blackbox_files()
                 elif job.kind == "flush" and job.ack is not None:
                     job.ack.set()

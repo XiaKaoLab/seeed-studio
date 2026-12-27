@@ -160,7 +160,8 @@ def scene_packet(stride: int, after: int, ack_ms: float | None = None, compact: 
 @app.websocket("/stream")
 async def stream(ws: WebSocket, stride: int = 2, compact: bool = False) -> None:
     if stride not in (1,2,4) or ws.headers.get("origin") not in (
-        "http://127.0.0.1:8618", "http://localhost:8618"
+        "http://127.0.0.1:8618", "http://localhost:8618",
+        "http://127.0.0.1:8601", "http://localhost:8601",
     ):
         await ws.close(code=1008)
         return

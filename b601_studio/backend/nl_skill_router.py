@@ -31,6 +31,20 @@ def parse_nl_command(text: str) -> dict[str, Any]:
     if any(k in low for k in ("关闭夹爪", "合上夹爪", "夹紧", "close gripper")):
         return {"skill": "gripper", "value": 0.85, "summary": "闭合夹爪"}
 
+    if any(k in low for k in ("动态抓", "移动抓", "跟踪抓", "拦截抓", "dynamic grasp", "moving grasp", "intercept")):
+        place_xyz = [0.24, 0.18, 0.055]
+        if any(k in low for k in ("右", "right")):
+            place_xyz = [0.24, -0.20, 0.055]
+        elif any(k in low for k in ("中", "前", "center", "front")):
+            place_xyz = [0.34, 0.0, 0.055]
+        elif any(k in low for k in ("左", "left")):
+            place_xyz = [0.24, 0.20, 0.055]
+        return {
+            "skill": "dynamic_grasp",
+            "place_xyz_m": place_xyz,
+            "summary": f"启动动态目标拦截抓取并放置到 {place_xyz}",
+        }
+
     if any(k in low for k in ("抓", "搬", "拿", "pick", "grasp")):
         place_xyz = [0.24, 0.18, 0.055]
         if any(k in low for k in ("右", "right")):

@@ -15,8 +15,8 @@ typedef struct {
 // Local constant acceleration implies v(end)=slope + a*dt/2. Use the
 // magnitude envelope, not the noisy slope sign. This is a model assumption,
 // not a certified speed bound. Never use this estimate to clear an interlock.
-static inline bool j6_project(j6_projection_t *s, uint32_t us, float q, float candidate) {
-    if(!us || !isfinite(q) || !isfinite(candidate) || fabsf(q)>3.14f) return false;
+static inline bool axis_project(j6_projection_t *s, uint32_t us, float q, float candidate, float range_rad, float range_rad_s) {
+    if(!us || !isfinite(q) || !isfinite(candidate) || fabsf(q)>range_rad) return false;
     if(!s->us){
         *s=(j6_projection_t){.us=us,.q_rad=q};
         return true;
@@ -24,7 +24,7 @@ static inline bool j6_project(j6_projection_t *s, uint32_t us, float q, float ca
     if(us<=s->us || us-s->us>=15000) return false;
     uint32_t span=us-s->us;
     float slope=(q-s->q_rad)*(1e6f/span);
-    float limit=33.f; // RS-00 reporting range
+    float limit=range_rad_s;
     if(s->span_us){
         float correction=fabsf(slope-s->slope_rad_s)*span/(span+s->span_us);
         limit=fminf(limit, fmaxf(fabsf(slope),fabsf(s->slope_rad_s))+correction);
@@ -32,4 +32,8 @@ static inline bool j6_project(j6_projection_t *s, uint32_t us, float q, float ca
     float v=copysignf(fminf(fabsf(candidate),limit),candidate);
     *s=(j6_projection_t){us,span,q,slope,v,v!=candidate};
     return true;
+}
+
+static inline bool j6_project(j6_projection_t *s, uint32_t us, float q, float candidate) {
+    return axis_project(s,us,q,candidate,3.14f,33.f);
 }

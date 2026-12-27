@@ -1,18 +1,19 @@
-# B601-RS closed-loop simulation policy deployment.
-# Created on 2026-12-18
+# B601-RS control API with explicit stop-confirmation failures.
+# Created on 2026-12-19, updated 2026-12-25
 # @author: https://github.com/Linmoqian
 """FastAPI + WebSocket server for B601-RS Bottom-Up Control Studio."""
 
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -20,10 +21,14 @@ from .config import MESHES_DIR, PRESET_POSES
 from .controller import B601Controller
 from .protocol import PARAMETER_TABLE
 from .rust_bridge import RustKernelBridge
+from .chat_stream import StreamRequest, stream_response, steer_stream
+from .taichu import router as taichu_router
+from .taichu_control import ChunkRequest, ControlRequest, run_control, submit_chunk, tool_catalog
+from .model_profiles import local_request, router as model_router
 
 FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
-controller = B601Controller()
+controller = B601Controller(defer_virtual_enable=True)
 rust_kernel = RustKernelBridge()
 
 
@@ -37,6 +42,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Seeed B601-RS Studio", version="1.0.0", lifespan=lifespan)
+app.include_router(taichu_router)
+app.include_router(model_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -136,6 +143,21 @@ class ImpedanceRequest(BaseModel):
     stiffness_n_m: list[float] | None = None
     damping_ns_m: list[float] | None = None
     target_xyz_m: list[float] | None = None
+    compliant_enabled: bool | None = None
+    ori_stiffness_nm_rad: list[float] | None = None
+    damping_ratio: float | None = None
+    stiction_scale: float | None = None
+    int_scale: float | None = None
+    torque_limit_nm: float | None = None
+
+
+class DynamicsOptionsRequest(BaseModel):
+    friction_comp_enabled: bool | None = None
+    use_passive_load_friction: bool | None = None
+    fric_scale: float | None = None
+    rs06_knee_enabled: bool | None = None
+    rs06_knee_in_sim: bool | None = None
+    gmo_enabled: bool | None = None
 
 
 class TcpWrenchRequest(BaseModel):
@@ -198,35 +220,60 @@ def get_state(after_seq: int = 0) -> dict[str, Any]:
 
 @app.post("/api/enable")
 def enable_all() -> dict[str, Any]:
-    return controller.enable_all()
+    try:
+        return controller.enable_all()
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _stop_response(result: dict[str, Any]) -> JSONResponse:
+    if result["ok"]:
+        return JSONResponse(result)
+    return JSONResponse({**result, "detail": result["reason"] + "，机械停稳未验证"}, status_code=409)
 
 
 @app.post("/api/disable")
-def disable_all(clear_fault: bool = False) -> dict[str, Any]:
-    return controller.disable_all(clear_fault=clear_fault)
+def disable_all(clear_fault: bool = False) -> JSONResponse:
+    return _stop_response(controller.disable_all(clear_fault=clear_fault))
+
+
+@app.post("/api/disable/recover")
+def disable_recover(clear_fault: bool = False, max_attempts: int = 3) -> JSONResponse:
+    attempts = max(1, min(int(max_attempts), 5))
+    result = controller.disable_all(clear_fault=clear_fault)
+    for _ in range(attempts - 1):
+        if result["ok"] or result.get("unsafe_ids"):
+            break
+        time.sleep(0.03)
+        result = controller.disable_all(clear_fault=clear_fault)
+    return _stop_response(result)
 
 
 @app.post("/api/estop")
-def emergency_stop() -> dict[str, Any]:
-    return controller.emergency_stop()
+def emergency_stop() -> JSONResponse:
+    return _stop_response(controller.emergency_stop())
 
 
 @app.post("/api/mode")
-def set_mode(req: ModeRequest) -> dict[str, Any]:
+def set_mode(req: ModeRequest) -> JSONResponse:
     try:
-        return controller.set_mode(req.mode)
+        result = controller.set_mode(req.mode)
+        return _stop_response(result) if req.mode == "IDLE" else JSONResponse(result)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/joints/{can_id}/enable")
 def enable_joint(can_id: int) -> dict[str, Any]:
-    return controller.enable_joint(can_id)
+    try:
+        return controller.enable_joint(can_id)
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.post("/api/joints/{can_id}/disable")
-def disable_joint(can_id: int, clear_fault: bool = False) -> dict[str, Any]:
-    return controller.disable_joint(can_id, clear_fault=clear_fault)
+def disable_joint(can_id: int, clear_fault: bool = False) -> JSONResponse:
+    return _stop_response(controller.disable_joint(can_id, clear_fault=clear_fault))
 
 
 @app.post("/api/joints/{can_id}/zero")
@@ -267,7 +314,30 @@ def set_impedance(req: ImpedanceRequest) -> dict[str, Any]:
         stiffness_n_m=req.stiffness_n_m,
         damping_ns_m=req.damping_ns_m,
         target_xyz_m=req.target_xyz_m,
+        compliant_enabled=req.compliant_enabled,
+        ori_stiffness_nm_rad=req.ori_stiffness_nm_rad,
+        damping_ratio=req.damping_ratio,
+        stiction_scale=req.stiction_scale,
+        int_scale=req.int_scale,
+        torque_limit_nm=req.torque_limit_nm,
     )
+
+
+@app.post("/api/dynamics/options")
+def set_dynamics_options(req: DynamicsOptionsRequest) -> dict[str, Any]:
+    return controller.set_dynamics_options(
+        friction_comp_enabled=req.friction_comp_enabled,
+        use_passive_load_friction=req.use_passive_load_friction,
+        fric_scale=req.fric_scale,
+        rs06_knee_enabled=req.rs06_knee_enabled,
+        rs06_knee_in_sim=req.rs06_knee_in_sim,
+        gmo_enabled=req.gmo_enabled,
+    )
+
+
+@app.post("/api/gmo/zero")
+def zero_gmo_bias() -> dict[str, Any]:
+    return controller.zero_gmo_bias()
 
 
 @app.post("/api/sim/wrench")
@@ -651,14 +721,120 @@ def get_policy_status() -> dict[str, Any]:
 
 class PolicyModeRequest(BaseModel):
     mode: str = ""
+    checkpoint_path: str | None = None
+
+
+class PolicyLoadRequest(BaseModel):
+    spec: str = Field(..., min_length=1)
+    action_space: str = "joint_abs"
+    max_step_rad: float = Field(default=0.35, ge=0.0, le=3.14)
+    timeout_ms: float = Field(default=0.0, ge=0.0, le=5000.0)
+    grip_invert: bool = False
 
 
 @app.post("/api/policy/mode")
 def set_policy_mode(req: PolicyModeRequest) -> dict[str, Any]:
     try:
-        return controller.set_policy_mode(req.mode)
+        return controller.set_policy_mode(req.mode, checkpoint_path=req.checkpoint_path)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/policy/load")
+def load_policy_any(req: PolicyLoadRequest) -> dict[str, Any]:
+    try:
+        return controller.load_policy_harness(
+            req.spec,
+            action_space=req.action_space,
+            max_step_rad=req.max_step_rad,
+            timeout_ms=req.timeout_ms,
+            grip_invert=req.grip_invert,
+        )
+    except (FileNotFoundError, ValueError, TypeError, ImportError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+class LLMHarnessRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    model: str = "rule"
+    dry_run: bool = False
+    max_steps: int = Field(default=1, ge=1, le=6)
+    fast_path: bool = False
+    image_b64: str | None = None
+    include_camera: bool = False
+    base_url: str | None = None
+    api_key: str | None = None
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+
+
+@app.get("/api/harness/tools")
+def harness_tools():
+    return tool_catalog(controller.bus.is_virtual)
+
+
+app.post("/api/harness/stream/{stream_id}/steer", dependencies=[Depends(local_request)])(steer_stream)
+
+
+@app.post("/api/harness/action-chunk", dependencies=[Depends(local_request)])
+def action_chunk(req: ChunkRequest):
+    try:
+        return submit_chunk(controller, req)
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (TypeError, ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/harness/stream", dependencies=[Depends(local_request)])
+def stream_chat(req: StreamRequest):
+    return stream_response(controller, req)
+
+
+@app.post("/api/harness/taichu", dependencies=[Depends(local_request)])
+def taichu_command(req: ControlRequest):
+    try:
+        return run_control(controller, req)
+    except (PermissionError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (TypeError, ValueError, KeyError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/harness/llm")
+def run_llm_harness(req: LLMHarnessRequest) -> dict[str, Any]:
+    from .llm_harness import EmbodiedLLMHarness, LLMConfig
+
+    img_b64 = req.image_b64
+    if req.include_camera and not img_b64:
+        try:
+            import base64
+            from . import d415 as _d415_mod
+            if hasattr(_d415_mod, "frame"):
+                f = _d415_mod.frame()
+                if isinstance(f, dict) and f.get("color"):
+                    img_b64 = str(f["color"])
+                elif isinstance(f, (bytes, bytearray)):
+                    img_b64 = base64.b64encode(f).decode("ascii")
+        except Exception:
+            img_b64 = None
+    cfg = LLMConfig(temperature=req.temperature, api_key=req.api_key, base_url=req.base_url)
+    try:
+        return EmbodiedLLMHarness(req.model, config=cfg).run(
+            req.prompt,
+            controller,
+            image_b64=img_b64,
+            dry_run=req.dry_run,
+            max_steps=req.max_steps,
+            fast_path=req.fast_path,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, TypeError, ImportError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/policy/start")
@@ -727,6 +903,97 @@ def execute_pbvs_pick_place(req: PbvsSceneRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+# ── Dynamic Grasping (Moving-Target Tracking & Intercept) API ─────────────
+
+class DynamicGraspStartRequest(BaseModel):
+    place_xyz_m: list[float] | None = None
+    object_xyz_m: list[float] | None = None
+    velocity_m_s: list[float] | None = None
+    sim_mode: str | None = None
+
+
+class DynamicTargetRequest(BaseModel):
+    xyz_m: list[float] | None = None
+    velocity_m_s: list[float] | None = None
+    timestamp_s: float | None = None
+    track_id: int | None = None
+    source: str = "external"
+    sim_enabled: bool | None = None
+    sim_mode: str = "linear"
+    amp_m: float = Field(default=0.08, ge=0.01, le=0.18)
+    freq_hz: float = Field(default=0.35, ge=0.05, le=1.0)
+
+
+@app.get("/api/dynamic-grasp/status")
+def get_dynamic_grasp_status() -> dict[str, Any]:
+    return controller.get_dynamic_grasp_status()
+
+
+@app.post("/api/dynamic-grasp/start")
+def start_dynamic_grasp(req: DynamicGraspStartRequest) -> dict[str, Any]:
+    try:
+        return controller.start_dynamic_grasp(
+            place_xyz_m=req.place_xyz_m,
+            object_xyz_m=req.object_xyz_m,
+            velocity_m_s=req.velocity_m_s,
+            sim_mode=req.sim_mode,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/dynamic-grasp/stop")
+def stop_dynamic_grasp() -> dict[str, Any]:
+    return controller.stop_dynamic_grasp()
+
+
+@app.post("/api/dynamic-grasp/target")
+def update_dynamic_grasp_target(req: DynamicTargetRequest) -> dict[str, Any]:
+    try:
+        if req.sim_enabled is not None:
+            return controller.configure_dynamic_target_sim(
+                enabled=req.sim_enabled,
+                mode=req.sim_mode,
+                velocity_m_s=req.velocity_m_s,
+                origin_xyz_m=req.xyz_m,
+                amp_m=req.amp_m,
+                freq_hz=req.freq_hz,
+            )
+        if req.xyz_m is None:
+            raise ValueError("请提供 xyz_m 或设置 sim_enabled")
+        return controller.update_dynamic_target(
+            xyz_m=req.xyz_m,
+            velocity_m_s=req.velocity_m_s,
+            timestamp_s=req.timestamp_s,
+            track_id=req.track_id,
+            source=req.source,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class DynamicD415Request(BaseModel):
+    objects: list[dict[str, Any]]
+    base_from_camera_m: list[list[float]]
+    timestamp_s: float | None = None
+    preferred_track_id: int | None = None
+    preferred_name: str | None = None
+
+
+@app.post("/api/dynamic-grasp/from-d415")
+def update_dynamic_grasp_from_d415(req: DynamicD415Request) -> dict[str, Any]:
+    try:
+        return controller.update_dynamic_target_from_d415(
+            objects=req.objects,
+            base_from_camera_m=req.base_from_camera_m,
+            timestamp_s=req.timestamp_s,
+            preferred_track_id=req.preferred_track_id,
+            preferred_name=req.preferred_name,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 # ── WebSocket Live Telemetry Stream (30 Hz) ───────────────────────────────
 
 @app.websocket("/ws/telemetry")
@@ -745,6 +1012,173 @@ async def telemetry_ws(ws: WebSocket) -> None:
         return
     except Exception:
         return
+
+
+# ── Integrated RealSense D415 / 4D Perception Routes ──────────────────────
+
+FRONTEND_ROOT = Path(__file__).resolve().parents[1] / "frontend"
+
+
+@app.get("/d415")
+def d415_page() -> FileResponse:
+    return FileResponse(FRONTEND_ROOT / "d415.html")
+
+
+@app.get("/viewer.js")
+def d415_viewer() -> FileResponse:
+    return FileResponse(FRONTEND_ROOT / "d415.js", media_type="text/javascript")
+
+
+@app.get("/three/{name}")
+def d415_three(name: str) -> FileResponse:
+    base = FRONTEND_ROOT / "node_modules/three"
+    paths = {
+        "three.module.js": "build/three.module.js",
+        "three.core.js": "build/three.core.js",
+        "OrbitControls.js": "examples/jsm/controls/OrbitControls.js",
+    }
+    if name not in paths:
+        raise HTTPException(status_code=404)
+    return FileResponse(base / paths[name], media_type="text/javascript")
+
+
+try:
+    from . import d415 as _d415
+
+    app.add_api_route("/frame", _d415.frame, methods=["POST"])
+    app.add_api_route("/point", _d415.point, methods=["GET"])
+    app.add_api_route("/scene", _d415.scene, methods=["POST"])
+    app.add_api_websocket_route("/stream", _d415.stream)
+except ImportError as _d415_exc:
+    _d415_err = f"D415 依赖缺失: {_d415_exc}"
+
+    @app.post("/frame")
+    def _d415_frame_unavailable() -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": _d415_err})
+
+    @app.get("/point")
+    def _d415_point_unavailable() -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": _d415_err})
+
+    @app.post("/scene")
+    def _d415_scene_unavailable() -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": _d415_err})
+
+    @app.websocket("/stream")
+    async def _d415_stream_unavailable(ws: WebSocket) -> None:
+        await ws.accept()
+        await ws.send_json({"detail": _d415_err})
+        await ws.close(code=1011)
+
+
+# ── Full-Duplex Multimodal Voice Routes (/voice & /ws/voice) ─────────────
+
+@app.get("/voice")
+def voice_page() -> FileResponse:
+    return FileResponse(FRONTEND_ROOT / "voice.html")
+
+
+@app.get("/voice.js")
+def voice_script() -> FileResponse:
+    return FileResponse(FRONTEND_ROOT / "voice.js", media_type="text/javascript")
+
+
+@app.get("/api/voice/status")
+def voice_status() -> dict[str, Any]:
+    import os
+    return {
+        "ws_path": "/ws/voice",
+        "page_path": "/voice",
+        "sample_rate_in": 16000,
+        "backends": ["local:<llm_spec>", "gemini_live:<model>", "openai_realtime:<model>"],
+        "keys_present": {
+            "gemini": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
+            "openai": bool(os.environ.get("OPENAI_API_KEY")),
+            "deepseek": bool(os.environ.get("DEEPSEEK_API_KEY")),
+            "qwen": bool(os.environ.get("DASHSCOPE_API_KEY")),
+        },
+    }
+
+
+@app.websocket("/ws/voice")
+async def voice_duplex_ws(ws: WebSocket) -> None:
+    import base64
+    import json
+    from .voice_duplex import VoiceConfig, create_voice_session
+
+    await ws.accept()
+    params = ws.query_params
+    spec = params.get("spec", "local:rule")
+    dry_run = params.get("dry_run", "false").lower() in ("1", "true", "yes")
+    cfg = VoiceConfig(
+        dry_run=dry_run,
+        api_key=params.get("api_key") or None,
+        base_url=params.get("base_url") or None,
+        voice_name=params.get("voice_name") or "Aoede",
+        asr_url=params.get("asr_url") or None,
+        asr_model=params.get("asr_model") or "whisper-1",
+        tts_url=params.get("tts_url") or None,
+        tts_model=params.get("tts_model") or "tts-1",
+        tts_voice=params.get("tts_voice") or "alloy",
+    )
+    send_lock = asyncio.Lock()
+
+    async def emit(event: dict[str, Any]) -> None:
+        async with send_lock:
+            await ws.send_json(event)
+
+    try:
+        session = create_voice_session(spec, controller, emit, cfg=cfg)
+        await session.start()
+        await emit({
+            "type": "ready",
+            "spec": spec,
+            "backend": session.backend,
+            "dry_run": dry_run,
+            "sample_rate_in": cfg.sample_rate_in,
+            "sample_rate_out": cfg.sample_rate_out,
+        })
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            if msg.get("bytes") is not None:
+                await session.push_audio(msg["bytes"])
+            elif msg.get("text") is not None:
+                data = json.loads(msg["text"])
+                kind = data.get("type", "")
+                if kind == "audio" and data.get("pcm16_b64"):
+                    await session.push_audio(base64.b64decode(data["pcm16_b64"]))
+                elif kind == "video" and data.get("jpeg_b64"):
+                    await session.push_video_jpeg(str(data["jpeg_b64"]))
+                elif kind == "text" and data.get("text"):
+                    await session.push_text(str(data["text"]))
+                elif kind == "barge_in":
+                    await session.trigger_barge_in(reason="client_barge_in")
+                elif kind == "ping":
+                    await emit({"type": "pong", "ts": time.time()})
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        try:
+            await emit({"type": "error", "detail": str(exc)})
+        except Exception:
+            pass
+    finally:
+        if "session" in locals():
+            await session.stop()
+
+
+# ── Built-in JSON-RPC 2.0 MCP Endpoint ───────────────────────────────────
+
+@app.post("/mcp")
+def mcp_endpoint(msg: dict[str, Any], request: Request) -> JSONResponse:
+    from ..mcp_server import handle_embedded
+
+    resp = handle_embedded(msg, request.scope["server"][1])
+    if resp is None:
+        return JSONResponse(status_code=204, content=None)
+    return JSONResponse(resp)
 
 
 # ── Static Official STL Meshes & Built Frontend ───────────────────────────

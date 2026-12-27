@@ -27,18 +27,31 @@ export default function FrontierView({ visible, offline, telemetry, onToast }) {
   const [pending, setPending] = useState(false);
   const busy = pending || training || policy.training;
   const rff = policy.mode === "rff";
-  const label = rff ? (policy.backend === "rust_rff" ? "RFF · Rust" : "RFF · NumPy") : policy.backend === "rust_native" ? "Rust" : "Python";
+  const label =
+    policy.mode === "diffusion"
+      ? "Diffusion · DDIM"
+      : policy.mode === "act_v2"
+        ? "ACT-v2"
+        : rff
+          ? (policy.backend === "rust_rff" ? "RFF · Rust" : "RFF · NumPy")
+          : policy.backend === "rust_native"
+            ? "Rust"
+            : "Python";
   const locked = Boolean(pbvs.contact) || offline || !policy.available || telemetry?.estop || telemetry?.mode !== "MIT_JOINT";
 
-  async function switchPolicy() {
+  async function selectPolicyMode(nextMode) {
     setPending(true);
     try {
-      await apiPost("/api/policy/mode", { mode: rff ? "rust" : "rff" });
+      await apiPost("/api/policy/mode", { mode: nextMode });
     } catch (err) {
       onToast?.(err.message);
     } finally {
       setPending(false);
     }
+  }
+
+  async function switchPolicy() {
+    await selectPolicyMode(rff ? "rust" : "rff");
   }
 
   async function runFastTrain() {
@@ -253,7 +266,27 @@ export default function FrontierView({ visible, offline, telemetry, onToast }) {
         </div>
 
         {!contact && <>
-        <label className="row-between" title="先训练并抓取，停止后可在两种策略之间切换">
+        <div className="row-between" style={{ gap: "4px" }}>
+          {[
+            ["rust", "Rust", true],
+            ["rff", "RFF", Boolean(policy.rff_ready)],
+            ["act_v2", "ACT-v2", Boolean(policy.act_v2_ready)],
+            ["diffusion", "DDIM", Boolean(policy.diffusion_ready)],
+          ].map(([m, title, ready]) => (
+            <button
+              type="button"
+              key={m}
+              className={`btn btn-sm ${policy.mode === m ? "btn-accent" : "btn-subtle"}`}
+              style={{ flex: 1, paddingInline: "4px" }}
+              aria-pressed={policy.mode === m}
+              disabled={offline || busy || policy.active || !ready}
+              onClick={() => selectPolicyMode(m)}
+            >
+              {title}
+            </button>
+          ))}
+        </div>
+        <label className="row-between" title="先训练并抓取，停止后可在策略之间切换">
           <span>部署 RFF 策略</span>
           <input type="checkbox" role="switch" aria-label="Deploy RFF Policy"
             checked={rff} disabled={offline || busy || policy.active || !policy.rff_ready}

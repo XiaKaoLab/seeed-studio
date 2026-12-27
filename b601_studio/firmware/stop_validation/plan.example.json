@@ -1,0 +1,19 @@
+{
+  "case": null,
+  "source": null,
+  "direction": null,
+  "limits": {
+    "max_gap_us": null,
+    "clock_error_us": null,
+    "angle_error_deg": null,
+    "motion_window_us": null,
+    "min_motion_deg": null,
+    "quiet_band_deg": null,
+    "min_hold_us": null,
+    "max_electrical_us": null,
+    "max_settle_us": null,
+    "max_j6_deg": null,
+    "max_overrun_deg": null,
+    "max_other_deg": null
+  }
+}

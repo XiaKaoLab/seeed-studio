@@ -7,7 +7,7 @@ A 路轮询可能漏帧，适用于低流量诊断。零帧无法证明电机离
 在 ESP-IDF 6.0.2 环境下将本目录复制至新的纯英文路径，避免已有 sdkconfig 覆盖默认值，运行
 `idf.py set-target esp32s3` 和 `idf.py build`。使用 16 MB Flash，DIO。
 确认板型、芯片、容量、安全设置并备份原 Flash 后使用 build/flash_args 分段烧录。
-不要将 48 V 接到开发板。烧录期间机械臂断电。
+不要将 48 V 接到开发板。部署按[项目规范第 3.3 节](../../../AGENTS.md)执行。电脑端工具构建和只读采样不需要断电。板卡烧录、复位前要确认机械臂有支撑，驱动能量已隔离。当前只有人工断电的接线须断开机械臂 48 V，保留 USB。已有独立硬件隔离方案时按经验证的设备维护规程执行。既有授权在原范围内有效。
 
 [官方示例](https://github.com/Xinyuan-LilyGO/T-2Can/tree/b0ded818efa67fb55cdfb7ff12df5d52d895ebce/examples/can)
 
@@ -142,3 +142,69 @@ J6OBS FAULT 代码 1 表示帧格式，2 表示反馈被拒，3 表示调度迟�
 当前固件使用 P6B 短包。第 25–28 字节（从 0 计）记录投影速度，第 29–32 字节保留 Type 24 原始力矩和温度（大端），取代旧的 α‑β 和固定卡尔曼输出。历史 I6B 文件仍可回放。
 板端在相邻两段位移的平均速度上估计局部加速度。速度幅度限制为两段平均速度绝对值较大者加上局部加速度绝对值乘半个当前周期，并受上报量程约束。估计超出 J6 模型位置范围或者时间无效时放弃窗口。这是诊断假设，不能覆盖原始安全观测。
 在 b601_studio 运行 `python -m backend.physical_replay` 可离线生成 logs/t2can/phy6.csv 和 phy6.json。按每轮开始前 J1–J5 角度不变、原始角与 URDF 对齐、夹爪归一化开度 0.5、无额外负载和默认摩擦参数计算。每个窗口单独差分，使用模型关节惯性，不附加仿真转子惯量。Type 24 与位置回读时间差保存在 offset_us。失能时支撑与静摩擦未知，力矩残差不可解释为接触力。此分析不向控制器回写。
+
+### BRIDGE1 USB-CAN 桥接与网页接管
+
+在独立的 ESP-IDF 6.0.2 构建目录执行 `idf.py -B build-bridge -DB601_BRIDGE=ON set-target esp32s3` 和 `idf.py -B build-bridge -DB601_BRIDGE=ON build`。此版本把 A 路 MCP2518FD 配置为 1 Mbps 正常模式，在 USB Serial/JTAG 与 CAN A 之间双向转发 29 位扩展帧；不再提供诊断查询，也不使用 B 路。
+
+固定 24 字节二进制包，最后两字节为前 22 字节的 CRC16-CCITT。TX 请求为 `A5 5A` + 序号 + CAN ID + flags + DLC + 数据；RX 上报为 `A5 5B` + 序号 + CAN ID + 毫秒时间戳 + flags + DLC + 数据；`A5 5C` 握手请求返回 `A5 5D` 与 `BRIDGE1`。启动时输出一条 `T2CAN BRIDGE1 1000000 A=OK` 文本行。
+
+网页端「总线」页新增 `t2can` 驱动，通道填 `COM10`。切换后保持 IDLE 与 SAFE_DEBUG，点击扫描确认七轴在线后再使能。此固件不内置运动联锁，由电脑端控制器负责 50 ms 反馈超时和急停。
+
+### PCFB7 / PCFB8 自动预检
+
+在 `b601_studio` 目录运行。先按下方 PCFB3 步骤构建并部署包含 `Bin2.observe_window` 的 Rust 扩展。PCFB8 使用 PCFB2 的三个构建开关，保留 PCFB7 的内部回环。启动标识以 `PCFB8 J6INFO J6LP ACK6` 开头。两版都不提供电机使能和运动输出。
+
+- `python -m backend.t2can_preflight` 自动识别唯一的 ESP32-S3，检查回环、空跑时限、七轴身份、MIT 配置和 300 ms 超时，使用 Rust 连续完成 200 次七轴位置查询和状态估计。默认不切换遥测、不发送失能、不修复参数。
+- `python -m backend.t2can_verify --inspect-j6` 在 PCFB8 上额外查询 J6 力矩限值、位置、速度和[电机固件版本](https://github.com/RobStride/EDULITE_A3/blob/main/el_a3_sdk/docs/电机通信协议汇总.md)。BIN2 命令 14 的应答类型为 13，单条结果，保留版本原始字节。板端重新核验七轴 UUID 后只发固定寄存器读和 Type 26 版本查询。仅接受预期的无故障 RESET 帧和版本前缀，其他布局均报错。PCFB7 跳过不支持的查询。版本号本身无法确认 MIT 量程。
+- 仅在机械臂受支撑、已失能且无其他控制源时，使用 `python -m backend.t2can_preflight --reset-tests`。该选项会临时切换 Type 24 遥测并向 J6 发送不清故障的 Type 4。先检查七轴 RESET，再测试主动停止、心跳中断和观察任务暂停，最后重新检查七轴 RESET。五个阶段复用一个串口连接，各自重查回环、身份、模式、超时和位置。失败立即中止，禁止据此启动电机。
+
+报告保存在 `logs/t2can/preflight-*.json`。其中 `completed` 仅表示诊断流程执行完毕，`run_stop_verified` 保持为假。`j6_register_limit_nm` 为驱动器读数，`j6_debug_limit_nm` 为软件指令上限。未读到寄存器时结果为 `null`。三种停止检查均在 RESET 下进行，不能证明带载制动或无人值守保护。
+
+单独测量时使用 `python -m backend.host_feedback --port COM10 --count 200 --transport window`，按实际设备替换端口。Rust 逐批校验并更新 18 维状态，整段结束后再交给 Python。每批只允许一条在途查询。`result_us` 从发起查询计至估计完成，不含整段返回、写盘或机械动作。需要逐帧返回 Python 时使用 `--transport rust`。两种路径均拒收间隔达到 15 ms 的反馈。操作系统调度和 USB 驱动可能延迟超时报错，不能用作独立停机回路。
+
+### PCFB6 J6 观察任务停顿诊断
+
+沿用 PCFB5 的失能前提。运行 `python -m backend.t2can_shadow stall-ack` 后，观察任务在第四个计算周期暂停四个系统节拍。高优先级监护任务每 500 µs 接受定时唤醒，检查 15 ms 计算时限、50 ms 心跳和 500 ms 窗口。若观察任务停顿，监护任务可接管积压遥测并发送 Type 4。验收要求 RESET 回包早于主任务恢复且遥测已关闭。last_tick_to_ack_us 为最后一次计算到确认的时间，pause_us 为同一起点到主任务恢复的时间。
+
+仅在 J6 诊断窗口内生效。两个任务共用 MCU、调度器、SPI 和 CAN。此测试不覆盖持锁卡死、总线中断或实际运动制动。固件没有使能和运动命令入口。
+
+### PCFB5 J6 静态停止与断心跳诊断
+
+仅用于受支撑、已失能且没有其他控制源的机械臂。在 b601_studio 运行 `python -m backend.t2can_shadow reset-ack` 测试主动停止，或 `python -m backend.t2can_shadow lease-ack` 测试停止发送心跳。后者要求板端明确报告心跳过期，收到其他停止原因则拒收。
+
+触发后先尝试 Type 4 失能，再关闭遥测并检查 120 ms 静默。触发起点为板端接收 STOP 或最后一次心跳后 50 ms。dispatch_us 包括调度、准备发送和检查排队遥测，ack_us 从触发 CAN 发送计到回包。旧应答、异常帧或无法区分的积压均使确认失败。trigger_to_ack_us 不含后续清理或电脑 USB 往返。
+
+看门狗只在诊断窗口内工作，不能保护窗口外的运动。没有使能、实际转动或制动验证。
+
+### PCFB4 J6 失能应答核验
+
+沿用 PCFB3 构建开关。仅在七轴已失能、机械臂受支撑且无其他控制源时，从 b601_studio 运行 `python -m backend.t2can_shadow reset-ack`。该诊断短时开启七轴遥测，停止采样并关闭上报后，向 J6 发送一次不清故障的 Type 4 失能帧。固件仅在收到匹配的无故障 RESET 应答时确认。ack_us 从板端触发发送计到收到回包，不含此前的静默等待，不能用于推算制动时间。未开放运动命令。
+
+### PCFB3 七轴位置流水查询
+
+沿用下方 PCFB2 构建开关和超时恢复流程。新标识以 `PCFB3 TMO6000 SYNC7 BIN2` 开头。仅位置读取允许提前发送下一轴查询，其他寄存器与 UUID 仍串行核对。任何应答次序或字段异常均拒收本批。
+
+在 rust_core 下执行 `cargo build --release --features python --lib`，将生成的 DLL 部署到项目的 `rust_core/target/release/b601_arm18.dll`。从 b601_studio 运行 `python -m backend.host_feedback --port COM10 --count 200 --transport rust`，按实际设备替换端口。仅用于已失能的只读采样。
+
+默认 rust 一问一答。python 为同固件对照。prefetch 最多额外排队一条只读位置请求，单次延迟较长，限吞吐测试。host_hz 按电脑收到的相邻采样间隔计算，board_hz 按板端批次完成时间计算，rtt_us 包含排队。两种时钟不直接相减。
+
+### PCFB2 电脑主控反馈桥与超时恢复
+
+构建时同时开启 `B601_VERIFY`、`B601_PC_FEEDBACK` 和 `B601_TIMEOUT_REPAIR`。启动标识为 `PCFB2 TMO6000 SYNC7 BIN2 B601 VERIFY1 LOCKED`。不使能电机，不保存整组参数。
+
+1. 在 b601_studio 目录用 `python -m backend.t2can_verify --binary` 核验七轴。控制模式值 0 本身不能证明失能。
+2. 确认机械臂受支撑、处于失能状态且没有其他控制源后，仅在超时为零时显式运行 `python -m backend.t2can_verify --repair-zero-300ms`。只允许将零值改为 6000。每次板卡启动每轴最多尝试一次。异常停止并检查读回，不盲目重试。
+3. 再次以 `--binary` 复核七轴 300 ms。电机重新供电后需重新核验。板卡仍通电且已用过修复机会时，须先按设备规程安全复位板卡，无需重新烧录。
+
+### PCFB1 电脑主控反馈桥
+
+构建时设置 `-DB601_VERIFY=ON -DB601_PC_FEEDBACK=ON -DB601_TIMEOUT_REPAIR=OFF`。启动标识为 `PCFB1 SYNC7 BIN2 B601 VERIFY1 LOCKED`。电脑发起 BIN2 位置查询或 SYNC7 限时观测，板端负责 CAN 收发和时间戳。此版本关闭 J6 影子控制、停止测试和测速会话入口，不开放电机使能或运动帧透传。
+
+在 b601_studio 目录运行 `python -m backend.t2can_verify` 检查板内回环和空跑。现场失能状态确认后，可用 `python -m backend.host_feedback --port COM10 --count 40` 检查七轴反馈，端口按实际设备选择。板内回环通过仅说明内部通信正常。
+
+### SYNC7 七轴观测
+
+在 b601_studio 下运行 `python -m backend.t2can_sync` 执行一次现场授权的失能观测。要求支撑稳妥且没有其他上报会话。临时切换七轴 Type 24 遥测，使用板端 50 ms 续期和 400 ms 观察窗口，结束后逐轴关闭上报并检查静默。失败不自动重试。没有运动指令。诊断记录保留速度异常，不允许用插值或统计结果解除原始联锁。
+板端缓存 360 个 16 字节原始记录，时间为 ESP32 轮询发现 CAN 接收数据的相对微秒数。关闭检查成功后按会话号读取 63 字节 CRC16 分页，每页最多三帧。禁止跨窗口拼接时间。遇到丢页、错误模式、故障、过温、时间倒退、角度跳变或单轴间隔达到 15 ms 则拒收。
+离线运行 `python -m backend.sync_replay`，按所有 sync7-数字.json 重新校验并生成 sync7-raw.csv、sync7-aligned.csv、sync7-gmo.csv、sync7-report.json。各轴重叠区每 10 ms 线性插值，offset_us 为最近原始帧时间减网格时间，spread_us 为这七帧的最大时间差。夹爪保留电机原始弧度，不作第七个旋转关节。GMO 仅回放 J1–J6，采用默认摩擦、半开夹爪和原始角度已对齐的假设。未同步电机内部时钟，未标定外力。

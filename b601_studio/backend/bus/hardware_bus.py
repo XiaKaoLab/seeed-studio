@@ -1,3 +1,6 @@
+# Bounded hardware CAN transport with strict RX data-frame validation.
+# Created on 2026-12-19
+# @author: https://github.com/Linmoqian
 """Universal Hardware CAN Transport for B601-RS (Windows & Linux).
 
 Supports seamless switching from VirtualRobstrideBus to physical hardware via python-can:
@@ -10,12 +13,13 @@ Supports seamless switching from VirtualRobstrideBus to physical hardware via py
 
 from __future__ import annotations
 
+import math
 import platform
 import time
 from typing import Any
 
-from ..config import B601_RS_JOINTS, CAN_BITRATE
-from ..protocol.robstride import CanFrame
+from ..config import B601_RS_JOINTS, CAN_BITRATE, CAN_TX_TIMEOUT_S
+from ..protocol.robstride import CanFrame, CommunicationType
 from .base import CanTransport
 
 
@@ -31,9 +35,18 @@ def detect_hardware_interfaces() -> dict[str, Any]:
             {"id": "gs_usb", "label": "CandleLight / gs_usb", "example_channel": "0"},
             {"id": "slcan", "label": "Serial SLCAN (COM / ttyACM)", "example_channel": "COM3"},
             {"id": "canalystii", "label": "创芯科技 Canalyst-II", "example_channel": "0"},
+            {"id": "t2can", "label": "T-2CAN BRIDGE1 (USB 串口桥)", "example_channel": "COM10"},
         ],
         "detected": [],
     }
+    try:
+        from .t2can_bridge import t2can_ports
+
+        info["detected"].extend(
+            {"interface": "t2can", "channel": port} for port in t2can_ports()
+        )
+    except Exception as exc:
+        info["probe_note"] = str(exc)
     try:
         import can  # type: ignore
 
@@ -42,10 +55,10 @@ def detect_hardware_interfaces() -> dict[str, Any]:
             configs = can.detect_available_configs(
                 interfaces=["socketcan", "pcan", "gs_usb", "slcan", "kvaser", "ixxat"]
             )
-            info["detected"] = [
+            info["detected"].extend(
                 {"interface": c.get("interface"), "channel": str(c.get("channel"))}
                 for c in configs
-            ]
+            )
         except Exception as exc:
             info["probe_note"] = str(exc)
     except ImportError:
@@ -90,6 +103,12 @@ class HardwareCanBus(CanTransport):
                 "连接真机 CAN 需要安装 python-can: pip install python-can"
             ) from exc
 
+        if self.interface == "t2can":
+            from .t2can_bridge import T2CanBridge
+
+            self._bus = T2CanBridge(self.channel, bitrate=self.bitrate)
+            return
+
         ch: Any = self.channel
         if self.interface in ("gs_usb", "canalystii") and str(ch).isdigit():
             ch = int(ch)
@@ -120,7 +139,7 @@ class HardwareCanBus(CanTransport):
         frame.direction = "TX"
         frame.timestamp = time.time()
         try:
-            self._bus.send(msg)
+            self._bus.send(msg, timeout=CAN_TX_TIMEOUT_S)
             self.record_frame(frame, periodic=periodic)
         except Exception:
             self.error_count += 1
@@ -132,13 +151,26 @@ class HardwareCanBus(CanTransport):
         msg = self._bus.recv(timeout=timeout)
         if msg is None:
             return None
-        if not msg.is_extended_id:
+        # Never turn TX echoes, CAN-FD, RTR, driver errors or frames of
+        # unknown age into an apparent fresh RobStride status.
+        if (not msg.is_extended_id or not msg.is_rx or msg.is_remote_frame
+                or msg.is_error_frame or msg.is_fd or msg.dlc != len(msg.data)
+                or not 0 <= msg.arbitration_id < (1 << 29) or msg.dlc > 8):
+            self.error_count += 1
             return None
+        timestamp = msg.timestamp
+        if not timestamp or not math.isfinite(timestamp) or timestamp < 0:
+            self.error_count += 1
+            if msg.arbitration_id >> 24 != CommunicationType.FAULT_REPORT:
+                return None
+            # Local reception time for an undated fault. A fault can only trip
+            # the interlock, never establish fresh position or RESET evidence.
+            timestamp = time.time()
         frame = CanFrame(
             arbitration_id=msg.arbitration_id,
             data=bytes(msg.data),
             is_extended_id=True,
-            timestamp=msg.timestamp or time.time(),
+            timestamp=timestamp,
             direction="RX",
         )
         self.record_frame(frame, periodic=periodic)

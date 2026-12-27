@@ -1,9 +1,10 @@
-// Frontier simulation policy controls and offline lock.
-// Created on 2026-12-18
+// Control panels, explicit stop feedback and offline lock.
+// Created on 2026-12-19, updated 2026-12-25
 // @author: https://github.com/Linmoqian
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiGet, apiPost, connectTelemetry } from "./api.js";
 import Viewport3D from "./components/Viewport3D.jsx";
+import TaichuControl from "./components/TaichuControl.jsx";
 import TopBar from "./components/TopBar.jsx";
 import TcpHud from "./components/TcpHud.jsx";
 import JointMitPanel from "./components/JointMitPanel.jsx";
@@ -41,6 +42,9 @@ export default function App() {
   const [wsOfflineLocked, setWsOfflineLocked] = useState(false);
   const [activeView, setActiveView] = useState("MIT_JOINT");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [switching, setSwitching] = useState(false);
+  const [hardware, setHardware] = useState({interface:"t2can", channel:"COM10"});
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [canLogs, setCanLogs] = useState([]);
   const [toast, setToast] = useState("");
@@ -55,6 +59,23 @@ export default function App() {
     clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(""), 2400);
   }, []);
+
+  async function switchBus(target) {
+    if (!wsOnline || switching) return;
+    setSwitching(true);
+    try {
+      const result = await apiPost("/api/can/switch", {...target, bitrate:1000000});
+      if (!result.virtual) setHardware(target);
+      setCanLogs([]);
+      showToast(result.virtual ? "已连接仿真机械臂" : `已连接 ${result.backend} · 失能 IDLE`);
+      return true;
+    } catch (err) {
+      showToast("切换失败 · " + err.message);
+      return false;
+    } finally {
+      setSwitching(false);
+    }
+  }
 
   // Load static URDF + parameter catalog + initial state, then open 30 Hz WebSocket
   useEffect(() => {
@@ -139,12 +160,8 @@ export default function App() {
 
   const handleEstop = useCallback(async () => {
     try {
-      const res = await apiPost("/api/estop");
-      showToast(
-        res?.blackbox_file
-          ? `急停已触发并保存 5s 黑匣子 (${res.blackbox_file})`
-          : "急停已触发：所有 CAN 电机立即失能"
-      );
+      await apiPost("/api/estop");
+      showToast("急停已锁存，七轴回报 RESET，机械停稳未验证");
     } catch (err) {
       showToast(err.message);
     }
@@ -153,12 +170,16 @@ export default function App() {
   const handleTogglePower = useCallback(async () => {
     const cur = latestTelemetryRef.current;
     try {
-      if (!cur || cur.mode === "IDLE" || cur.estop) {
+      if (!cur) {
+        showToast("未收到遥测，禁止使能");
+        return;
+      }
+      if (cur.mode === "IDLE" || cur.estop) {
         await apiPost("/api/enable");
         showToast("全部 7 路 RobStride 电机已使能");
       } else {
         await apiPost("/api/disable");
-        showToast("全部电机已失能进入自由状态");
+        showToast("七轴回报 RESET，机械停稳未验证");
       }
     } catch (err) {
       showToast(err.message);
@@ -299,10 +320,13 @@ export default function App() {
       />
 
       <TopBar
+        hardware={hardware}
+        switching={switching}
+        onSwitchBus={switchBus}
         telemetry={telemetry}
         wsOnline={wsOnline}
         activeView={activeView}
-        onSelectMode={handleSelectMode}
+        onSelectMode={mode=>{setChatOpen(false);handleSelectMode(mode);}}
         onTogglePower={handleTogglePower}
         onToggleSafetyProfile={handleToggleSafetyProfile}
         onOpenShortcuts={() => setShortcutsOpen(true)}
@@ -320,12 +344,19 @@ export default function App() {
       )}
 
       <aside
-        className={`inspector ${wsOfflineLocked ? "inspector-locked" : ""}`}
+        className={`inspector ${chatOpen ? "chat-open" : ""} ${wsOfflineLocked ? "inspector-locked" : ""}`}
         aria-label="机械臂控制面板"
         aria-disabled={wsOfflineLocked}
       >
+        <div className="panel-tabs">
+          <button aria-pressed={chatOpen} onClick={()=>setChatOpen(true)}>对话</button>
+          <button aria-pressed={!chatOpen} onClick={()=>setChatOpen(false)}>手动控制</button>
+        </div>
+        <TaichuControl visible={chatOpen} snapshot={(maxSide)=>viewportRef.current?.snapshot(maxSide)} presets={robotModel?.presets ?? {}} key={telemetry?.bus?.backend} telemetry={telemetry} offline={!wsOnline || switching} />
+        <div hidden={chatOpen}>
         {activeView === "MIT_JOINT" && (
           <JointMitPanel
+            urdf={robotModel?.urdf}
             presets={robotModel?.presets ?? {}}
             telemetry={telemetry}
             onMitChange={sendMitThrottled}
@@ -344,9 +375,12 @@ export default function App() {
         {activeView === "TRAJECTORY" && (
           <TrajectoryPanel telemetry={telemetry} onToast={showToast} />
         )}
+        </div>
       </aside>
 
       <CanLabDrawer
+        onSwitchBus={switchBus}
+        switching={switching}
         offline={wsOfflineLocked}
         open={drawerOpen}
         onToggleOpen={() => setDrawerOpen((v) => !v)}

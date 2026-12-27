@@ -1,5 +1,5 @@
 /* Studio design tokens and cycle profiling display.
- * Created on 2026-12-18
+ * Created on 2026-12-18, updated 2026-12-25
  * @author: https://github.com/Linmoqian
  */
 :root {
@@ -120,6 +120,11 @@ body,
   border-radius: var(--radius-pill);
 }
 
+.arm-target {display:flex;gap:2px;padding:3px;border-radius:20px;background:var(--surface-muted)}
+.arm-target button {font:inherit;font-size:12px;padding:4px 9px;border-radius:18px;white-space:nowrap;cursor:pointer;color:var(--ink-muted);background:transparent;border:0}
+.arm-target button[aria-pressed=true] {background:var(--ink);color:white;opacity:1;cursor:default}
+.arm-target button:last-child[aria-pressed=true] {background:var(--danger)}
+@media(max-width:1280px){.topbar .kbd-mini{display:none}.topbar .mode-btn{padding:0 7px}}
 .brand-mark {
   width: 8px;
   height: 8px;
@@ -553,6 +558,23 @@ body,
 }
 
 /* ── De-boxed Hairline Joint List (7 Axes Fit Comfortably) ───────── */
+.pose-plan {
+  background: var(--surface-muted);
+  padding: 8px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-md);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.pose-plan > button { width: 100%; border: 0; background: transparent; cursor: pointer; color: var(--ink); }
+.pose-plan a, .pose-plan button span { color: var(--accent); }
+.pose-stage { position: relative; height: 176px; overflow: hidden; border-radius: var(--radius-sm); margin: 8px 0; }
+.pose-stage .viewport { position: absolute; }
+.pose-stage > span { position: absolute; top: 6px; left: 8px; z-index: 2; pointer-events: none; }
+.pose-plan .pose-grid, .pose-values { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 8px; }
+.pose-grid button[aria-pressed=true] { background: var(--accent); color: var(--surface-solid); }
+.pose-plan p { margin: 8px 0 0; }
+
 .joint-list {
   display: flex;
   flex-direction: column;

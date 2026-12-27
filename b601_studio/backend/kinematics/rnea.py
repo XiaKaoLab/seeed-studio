@@ -212,3 +212,79 @@ class B601RNEA:
             n_next = n_i
 
         return tau
+
+    def mass_matrix(
+        self,
+        q6: Sequence[float],
+        gripper_norm: float = 0.5,
+    ) -> np.ndarray:
+        """Compute exact 6x6 symmetric SPD link mass matrix M(q) via CoM Jacobians (~80 us).
+
+        Excludes motor reflected rotor inertia (armature) so callers can add
+        hardware-identified armature explicitly without double-counting.
+        """
+        n = 6
+        bodies = [*self.inertias[:5], self._wrist(gripper_norm)]
+        R_w: list[np.ndarray] = [np.eye(3)] * n
+        p_w: list[np.ndarray] = [np.zeros(3)] * n
+        a_w = np.empty((n, 3), dtype=np.float64)
+        com_w = np.empty((n, 3), dtype=np.float64)
+
+        R_prev = np.eye(3, dtype=np.float64)
+        p_prev = np.zeros(3, dtype=np.float64)
+        for i in range(n):
+            step = self.chain[i]
+            p_i = p_prev + R_prev @ step.p_origin
+            R_i = R_prev @ step.R_origin @ axis_angle_matrix(step.axis, float(q6[i]))
+            R_w[i] = R_i
+            p_w[i] = p_i
+            a_w[i] = R_i @ step.axis
+            com_w[i] = p_i + R_i @ bodies[i].com
+            R_prev = R_i
+            p_prev = p_i
+
+        M = np.zeros((n, n), dtype=np.float64)
+        for k in range(n):
+            body = bodies[k]
+            if body.mass <= 0.0 and not np.any(body.inertia):
+                continue
+            Jv = np.zeros((3, n), dtype=np.float64)
+            Jw = np.zeros((3, n), dtype=np.float64)
+            ck = com_w[k]
+            for j in range(k + 1):
+                aj = a_w[j]
+                Jw[:, j] = aj
+                r = ck - p_w[j]
+                Jv[0, j] = aj[1] * r[2] - aj[2] * r[1]
+                Jv[1, j] = aj[2] * r[0] - aj[0] * r[2]
+                Jv[2, j] = aj[0] * r[1] - aj[1] * r[0]
+            I_world = R_w[k] @ body.inertia @ R_w[k].T
+            M += body.mass * (Jv.T @ Jv) + Jw.T @ I_world @ Jw
+
+        return 0.5 * (M + M.T)
+
+    def coriolis_transpose_dq(
+        self,
+        q6: Sequence[float],
+        dq6: Sequence[float],
+        gripper_norm: float = 0.5,
+        eps_s: float = 1e-5,
+    ) -> np.ndarray:
+        """Compute exact C(q, dq)^T @ dq = Mdot(q) @ dq - C(q, dq) @ dq in 3 O(n) RNEA calls.
+
+        Matches the Lagrangian kinetic-energy gradient d(0.5 * dq^T M(q) dq)/dq without
+        constructing the 6x6 mass matrix or Christoffel symbols. Used by the Generalized
+        Momentum Observer (GMO) to cancel high-speed inertial coupling residuals.
+        """
+        v = np.asarray(dq6, dtype=np.float64)
+        if float(v @ v) < 1e-8:
+            return np.zeros(6, dtype=np.float64)
+        q = np.asarray(q6, dtype=np.float64)
+        delta = float(eps_s) * v
+        zero_g = (0.0, 0.0, 0.0)
+        zero_6 = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        p_plus = np.asarray(self.inverse_dynamics(q + delta, zero_6, v, zero_g, gripper_norm), dtype=np.float64)
+        p_minus = np.asarray(self.inverse_dynamics(q - delta, zero_6, v, zero_g, gripper_norm), dtype=np.float64)
+        mdot_v = (p_plus - p_minus) / (2.0 * float(eps_s))
+        c_v = np.asarray(self.inverse_dynamics(q, v, zero_6, zero_g, gripper_norm), dtype=np.float64)
+        return mdot_v - c_v

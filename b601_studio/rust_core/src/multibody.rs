@@ -1,8 +1,12 @@
 // Six-axis URDF inertia, velocity bias and forward dynamics for virtual CAN.
-// Created on 2026-12-18
+// Created on 2026-12-19
 // @author: https://github.com/Linmoqian
 use super::{feedback::FeedbackV1, mat3_vec, vec_add, vec_sub};
 use pyo3::{exceptions::PyValueError, prelude::*};
+
+#[path = "coupled.rs"]
+mod coupled;
+pub(crate) use coupled::Arm18;
 
 type V = [f64; 3];
 type Q = [f64; 6];
@@ -59,6 +63,7 @@ fn solve(l: &M, mut b: Q) -> Q {
     b
 }
 
+#[derive(Clone)]
 #[pyclass(frozen)]
 pub(crate) struct MultibodyV1 {
     geometry: FeedbackV1,
@@ -160,6 +165,9 @@ impl MultibodyV1 {
             axes,
             stop,
         }
+    }
+    fn arm_filter(&self, travel: f64, variance: f64, jerk: f64) -> PyResult<coupled::Arm18> {
+        coupled::Arm18::new(self.clone(), travel, variance, jerk)
     }
     fn terms(&self, q: Q, dq: Q, travel: f64, gravity: f64) -> (M, Q) {
         self.assemble(q, dq, travel, gravity)

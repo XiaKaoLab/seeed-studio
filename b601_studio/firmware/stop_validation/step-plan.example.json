@@ -1,0 +1,20 @@
+{
+  "case": "j6_step",
+  "source": null,
+  "direction": null,
+  "limits": {
+    "max_gap_us": null,
+    "clock_error_us": null,
+    "angle_error_deg": null,
+    "quiet_band_deg": null,
+    "min_hold_us": null,
+    "max_settle_us": null,
+    "max_j6_deg": null,
+    "max_overrun_deg": null,
+    "max_other_deg": null,
+    "target_tolerance_deg": null,
+    "torque_error_nm": null,
+    "max_run_off_us": null,
+    "max_start_us": null
+  }
+}

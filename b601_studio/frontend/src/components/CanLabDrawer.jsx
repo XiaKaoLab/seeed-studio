@@ -1,5 +1,5 @@
 // Frontier simulation policy controls and offline lock.
-// Created on 2026-12-18
+// Created on 2026-12-19, updated 2026-12-25
 // @author: https://github.com/Linmoqian
 import { useEffect, useState } from "react";
 import { apiGet, apiPost } from "../api.js";
@@ -29,6 +29,7 @@ const DEFAULT_CHANNEL_BY_IFACE = {
   gs_usb: "0",
   slcan: "COM3",
   canalystii: "0",
+  t2can: "COM10",
 };
 
 const LAB_TABS = [
@@ -44,6 +45,7 @@ const LAB_TABS = [
 ];
 
 export default function CanLabDrawer({
+  onSwitchBus, switching,
   offline,
   open,
   onToggleOpen,
@@ -131,7 +133,7 @@ export default function CanLabDrawer({
     } else if (open && activeLab === "audit") {
       refreshAuditLogs();
     }
-  }, [open, activeLab]);
+  }, [open, activeLab, telemetry?.blackbox?.last_saved_file, telemetry?.blackbox?.last_failed_file]);
 
   async function handleScanBus() {
     try {
@@ -193,24 +195,8 @@ export default function CanLabDrawer({
   }
 
   async function handleSwitchBus() {
-    if (
-      hwIface !== "virtual" &&
-      !window.confirm(
-        `确认切换至物理 CAN 总线 (${hwIface}:${hwChannel})？\n切换后系统将强制保持失能 IDLE 与 50% 安全限幅。`
-      )
-    ) {
-      return;
-    }
-    try {
-      const res = await apiPost("/api/can/switch", {
-        interface: hwIface,
-        channel: hwChannel,
-        bitrate: 1000000,
-      });
-      onToast(`已切换至 ${res.backend}`);
+    if (await onSwitchBus({interface:hwIface,channel:hwChannel.trim()})) {
       refreshHardwareInfo();
-    } catch (err) {
-      onToast(`切换失败: ${err.message}`);
     }
   }
 
@@ -397,8 +383,12 @@ export default function CanLabDrawer({
                     type="button"
                     className="btn btn-subtle btn-sm"
                     onClick={async () => {
-                      await apiPost(`/api/joints/${motorId}/disable?clear_fault=true`);
-                      onToast(`ID ${motorId} 已清故障`);
+                      try {
+                        await apiPost(`/api/joints/${motorId}/disable?clear_fault=true`);
+                        onToast(`J${motorId} 回报 RESET，故障位已清除`);
+                      } catch (err) {
+                        onToast(err.message);
+                      }
                     }}
                   >
                     清故障
@@ -511,6 +501,7 @@ export default function CanLabDrawer({
                     <option value="gs_usb">gs_usb · CandleLight / USB-CAN</option>
                     <option value="slcan">slcan · 串口转 CAN (COM / ttyACM)</option>
                     <option value="canalystii">canalystii · 创芯科技 Canalyst-II</option>
+                    <option value="t2can">t2can · T-2CAN BRIDGE1 串口桥</option>
                   </select>
                 </div>
                 <div className="form-row">
@@ -523,7 +514,7 @@ export default function CanLabDrawer({
                   />
                 </div>
                 <div className="btn-row">
-                  <button type="button" className="btn btn-primary btn-sm" onClick={handleSwitchBus}>
+                  <button type="button" disabled={offline || switching} className="btn btn-primary btn-sm" onClick={handleSwitchBus}>
                     连接所选总线
                   </button>
                   <button type="button" className="btn btn-subtle btn-sm" onClick={refreshHardwareInfo}>
@@ -549,9 +540,12 @@ export default function CanLabDrawer({
                     type="button"
                     className="btn btn-icon-label btn-primary btn-sm"
                     onClick={async () => {
-                      const res = await apiPost("/api/logs/blackbox/dump");
-                      onToast(`已保存黑匣子: ${res.file}`);
-                      refreshAuditLogs();
+                      try {
+                        await apiPost("/api/logs/blackbox/dump");
+                        onToast("已请求保存，写入完成后自动更新快照列表");
+                      } catch (err) {
+                        onToast(err.message);
+                      }
                     }}
                   >
                     <IconSave size={13} />
@@ -567,6 +561,11 @@ export default function CanLabDrawer({
                   </button>
                 </div>
                 <div className="lab-output mono">
+                  {telemetry?.blackbox?.last_failed_file && (
+                    <div role="alert" className="status-pill warn">
+                      快照保存失败 · {telemetry.blackbox.last_failed_file}
+                    </div>
+                  )}
                   {`内存缓冲: ${telemetry?.blackbox?.buffered_frames ?? 0} / ${
                     telemetry?.blackbox?.capacity_frames ?? 1000
                   } 帧 (${telemetry?.blackbox?.buffer_seconds ?? 0} s)\n` +

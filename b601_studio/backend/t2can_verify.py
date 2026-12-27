@@ -1,9 +1,10 @@
 # ESP32-S3 VERIFY1 host bridge. No motion. Optional separate fixed timeout repair.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import math
 import struct
@@ -82,7 +83,37 @@ def repair_missing(port: serial.Serial, before: list[int]) -> list[int]:
     return expected
 
 
-def verify(read_arm: bool = False, *, repair: bool = False, binary: bool = False) -> dict[str, Any]:
+def check_repair_banner(banner: str) -> None:
+    suffix = "B601 VERIFY1 LOCKED 1000000 A=OK"
+    if not banner.startswith(("TMO6000 " + suffix, "TMO6000 SYNC7 BIN2 " + suffix)):
+        raise RuntimeError("Timeout repair unavailable on this firmware")
+
+
+def check_feedback_banner(line: str) -> str:
+    """Recognize only the locked board builds with a known diagnostic set."""
+    suffix = "J6LP ACK6 TMO6000 SYNC7 BIN2 B601 VERIFY1 LOCKED 1000000 A=OK"
+    for prefix in ("PCFB7 ", "PCFB8 J6INFO "):
+        if line == prefix+suffix or line.startswith(prefix+suffix+" "):
+            return prefix.split()[0]
+    raise RuntimeError("Unrecognized or unavailable locked PC feedback board")
+
+
+def checked_positions(port: serial.Serial) -> list[float]:
+    """Revalidate the live peer before each independent diagnostic on an open port."""
+    if (port.write(packet(0)) != 8 or
+            not wait_line(port, b"PROBE ").startswith("PROBE axis=1 internal=1 issued=1 match=1 ")):
+        raise RuntimeError("Internal loopback failed")
+    reader = BatchReader(port)
+    reader.read(0)
+    if reader.read(2) != [0]*7 or reader.read(3) != [REPAIR_RAW]*7:
+        raise RuntimeError("Unexpected diagnostic mode or timeout")
+    return list(map(float, reader.read(1)))
+
+
+def verify(read_arm: bool = False, *, repair: bool = False, binary: bool = False,
+           inspect_j6: bool = False) -> dict[str, Any]:
+    if inspect_j6 and (not binary or repair):
+        raise ValueError("J6 inspection requires read-only BIN2")
     ports = [p.device for p in comports() if (p.vid,p.pid)==(0x303A,0x1001)]
     if len(ports)!=1:
         raise RuntimeError("Expected one ESP32-S3 USB port")
@@ -90,7 +121,12 @@ def verify(read_arm: bool = False, *, repair: bool = False, binary: bool = False
     with serial.Serial(ports[0],115200,timeout=.03,write_timeout=.15) as port:
         if binary and repair:
             raise ValueError("BIN2 is read-only")
-        wait_line(port,(b"TMO6000 " if repair else b"BIN2 " if binary else b"")+b"B601 VERIFY1 LOCKED 1000000 A=OK")
+        if inspect_j6:
+            result["firmware"] = check_feedback_banner(wait_line(port, b"PCFB"))
+        elif repair:
+            check_repair_banner(wait_line(port,b"TMO6000 "))
+        else:
+            wait_line(port,(b"BIN2 " if binary else b"")+b"B601 VERIFY1 LOCKED 1000000 A=OK")
         port.write(packet(0))
         probe = wait_line(port,b"PROBE ")
         if "internal=1 issued=1 match=1" not in probe:
@@ -127,6 +163,10 @@ def verify(read_arm: bool = False, *, repair: bool = False, binary: bool = False
                 result["timeout_raw"] = repair_missing(port,result["before_raw"])
             result["timeout_ms"] = [v/CAN_TIMEOUT_TICKS_PER_MS for v in result["timeout_raw"]]
             result["zero_timeout_ids"] = [i for i, value in enumerate(result["timeout_raw"],1) if value == 0]
+            if inspect_j6 and result["firmware"] == "PCFB8" and reader is not None:
+                if result["run_mode"] != [0]*7 or result["timeout_raw"] != [REPAIR_RAW]*7:
+                    raise RuntimeError("Unexpected mode or timeout before J6 inspection")
+                result["j6_info"] = asdict(reader.read_j6_info())
     return result
 
 
@@ -135,6 +175,8 @@ if __name__=="__main__":
     parser.add_argument("--read-arm",action="store_true",help="Query seven UUIDs and read-only parameters")
     parser.add_argument("--repair-zero-300ms", action="store_true", help="Explicit volatile timeout repair only")
     parser.add_argument("--binary", action="store_true", help="Read seven axes with BIN2 CRC and sequence checks")
+    parser.add_argument("--inspect-j6", action="store_true", help="Read J6 registers and version on locked PCFB8")
     args = parser.parse_args()
-    print(json.dumps(verify(args.read_arm, repair=args.repair_zero_300ms, binary=args.binary)))
+    print(json.dumps(verify(args.read_arm, repair=args.repair_zero_300ms,
+                            binary=args.binary or args.inspect_j6, inspect_j6=args.inspect_j6)))
 

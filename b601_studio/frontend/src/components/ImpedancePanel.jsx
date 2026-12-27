@@ -21,13 +21,22 @@ export default function ImpedancePanel({ telemetry, onToast }) {
   const [kDraft, setKDraft] = useState(null);
   const [dDraft, setDDraft] = useState(null);
   const [zDraft, setZDraft] = useState(null);
+  const [zetaDraft, setZetaDraft] = useState(null);
+  const [intDraft, setIntDraft] = useState(null);
 
   const imp = telemetry?.impedance;
+  const gmo = telemetry?.gmo;
   const safety = telemetry?.safety;
 
   const kVal = kDraft !== null ? kDraft : (imp?.stiffness_n_m?.[0] ?? 240);
   const dVal = dDraft !== null ? dDraft : (imp?.damping_ns_m?.[0] ?? 22);
-  const [fx, fy, fz] = imp?.tcp_force_est_n ?? [0, 0, 0];
+  const compliantOn = imp?.compliant_enabled ?? true;
+  const zetaVal = zetaDraft !== null ? zetaDraft : (imp?.damping_ratio ?? 0.8);
+  const intVal = intDraft !== null ? intDraft : (imp?.int_scale ?? 0.85);
+  const dCart = imp?.directional_damping ?? [0, 0, 0, 0, 0, 0];
+  const tauInt = imp?.tau_int_nm ?? [0, 0, 0, 0, 0, 0];
+  const tauIntNorm = Math.hypot(...tauInt);
+  const [fx, fy, fz] = gmo?.enabled ? (gmo.f_ext_n ?? [0, 0, 0]) : (imp?.tcp_force_est_n ?? [0, 0, 0]);
 
   const zFenceOn = safety?.z_fence_enabled ?? true;
   const zMinMm = zDraft !== null ? zDraft : (safety?.table_z_min_mm ?? 40);
@@ -39,6 +48,24 @@ export default function ImpedancePanel({ telemetry, onToast }) {
       stiffness_n_m: [k, k, k],
       damping_ns_m: [d, d, d],
     });
+  }
+
+  async function patchImpedance(patch, toastMsg) {
+    try {
+      await apiPost("/api/impedance", patch);
+      if (toastMsg) onToast(toastMsg);
+    } catch (err) {
+      onToast(err.message);
+    }
+  }
+
+  async function zeroGmo() {
+    try {
+      await apiPost("/api/gmo/zero");
+      onToast("GMO 静止外力零偏已归零");
+    } catch (err) {
+      onToast(err.message);
+    }
   }
 
   async function poke(forceVec, label, duration = 0.45) {
@@ -133,16 +160,93 @@ export default function ImpedancePanel({ telemetry, onToast }) {
         </div>
       </div>
 
+      {/* Cholesky Anti-Chatter & Sub-mm Return Integrator */}
+      <div className="control-block">
+        <div className="section-subhead">
+          <span>亚毫米防振阻抗</span>
+          <button
+            type="button"
+            className={`chip-toggle ${compliantOn ? "active" : ""}`}
+            title="Cholesky 方向等效质量临界阻尼 + 静摩擦死区辅助 + 接触门控有界微积分器"
+            onClick={() =>
+              patchImpedance(
+                { compliant_enabled: !compliantOn },
+                !compliantOn ? "已启用 Cholesky 防振阻抗" : "已切回基础弹簧阻尼"
+              )
+            }
+          >
+            <span>{compliantOn ? "Cholesky 防振" : "基础模式"}</span>
+          </button>
+        </div>
+        {compliantOn && (
+          <>
+            <div className="slider-field">
+              <div className="slider-head">
+                <span>临界阻尼比 ζ</span>
+                <strong className="mono">{Number(zetaVal).toFixed(2)}</strong>
+              </div>
+              <input
+                type="range"
+                min="0.35"
+                max="1.4"
+                step="0.05"
+                value={zetaVal}
+                style={{ "--pct": `${((zetaVal - 0.35) / 1.05) * 100}%` }}
+                onPointerUp={() => setZetaDraft(null)}
+                onBlur={() => setZetaDraft(null)}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  setZetaDraft(v);
+                  patchImpedance({ damping_ratio: v });
+                }}
+              />
+            </div>
+            <div className="slider-field">
+              <div className="slider-head">
+                <span>死区微积分</span>
+                <strong className="mono">
+                  {Number(intVal).toFixed(2)} · |τᵢ| {tauIntNorm.toFixed(2)}
+                </strong>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="1.1"
+                step="0.05"
+                value={intVal}
+                style={{ "--pct": `${(intVal / 1.1) * 100}%` }}
+                onPointerUp={() => setIntDraft(null)}
+                onBlur={() => setIntDraft(null)}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  setIntDraft(v);
+                  patchImpedance({ int_scale: v });
+                }}
+              />
+            </div>
+            <div className="range-caption mono" title="方向等效质量临界阻尼（平动上限 25 / 腕部上限 0.80）">
+              <span>D平 [{dCart.slice(0, 3).map((v) => Number(v).toFixed(1)).join(",")}]</span>
+              <span>D腕 [{dCart.slice(3, 6).map((v) => Number(v).toFixed(2)).join(",")}]</span>
+            </div>
+          </>
+        )}
+      </div>
+
       {/* 3D Virtual TCP Force Poke */}
       <div className="control-block">
         <div className="section-subhead">
-          <span>末端外力推搡 (18 N)</span>
-          <span className="mono muted">
-            {fx >= 0 ? "+" : ""}
-            {fx.toFixed(0)} / {fy >= 0 ? "+" : ""}
-            {fy.toFixed(0)} / {fz >= 0 ? "+" : ""}
-            {fz.toFixed(0)} N
-          </span>
+          <span>末端外力 (GMO)</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span className="mono muted">
+              {fx >= 0 ? "+" : ""}
+              {fx.toFixed(1)} / {fy >= 0 ? "+" : ""}
+              {fy.toFixed(1)} / {fz >= 0 ? "+" : ""}
+              {fz.toFixed(1)} N
+            </span>
+            <button type="button" className="chip-toggle" title="校准 GMO 静止零偏" onClick={zeroGmo}>
+              归零
+            </button>
+          </div>
         </div>
         <div className="nudge-grid" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
           {WRENCH_POKES.map((w) => (

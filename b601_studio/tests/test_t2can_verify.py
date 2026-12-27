@@ -1,5 +1,5 @@
 # Locked T2CAN USB vocabulary, readback and rejection of incomplete scans.
-# Created on 2026-12-18
+# Created on 2026-12-19
 # @author: https://github.com/Linmoqian
 from __future__ import annotations
 
@@ -181,3 +181,51 @@ def test_phy6_stationary_residual() -> None:
     rows[1]["q_us"]=25000
     with pytest.raises(ValueError):
         assess(model,[0.]*7,rows)
+
+
+def test_repair_capability() -> None:
+    from b601_studio.backend.t2can_verify import check_repair_banner
+
+    suffix = "B601 VERIFY1 LOCKED 1000000 A=OK rxA=0"
+    for prefix in ("TMO6000 ", "TMO6000 SYNC7 BIN2 "):
+        check_repair_banner(prefix + suffix)
+    for bad in ("SYNC7 BIN2 " + suffix, "TMO6000 " + suffix.replace("A=OK", "A=FAIL")):
+        with pytest.raises(RuntimeError):
+            check_repair_banner(bad)
+
+
+def test_reset_ack_capability() -> None:
+    from b601_studio.backend.t2can_shadow import check_ack_banner
+
+    suffix = "BIN2 B601 VERIFY1 LOCKED 1000000 A=OK rxA=0"
+    for prefix in ("ACK4 J6OBS ", "ACK4 TMO6000 SYNC7 "):
+        check_ack_banner(prefix + suffix)
+    for bad in ("TMO6000 SYNC7 " + suffix, "ACK4 TMO6000 SYNC7 " + suffix.replace("A=OK", "A=FAIL")):
+        with pytest.raises(RuntimeError):
+            check_ack_banner(bad)
+
+def test_fast_stop_distinguishes_lease_from_host_stop() -> None:
+    from b601_studio.backend.t2can_shadow import check_ack_banner, parse_ack
+
+    check_ack_banner("ACK5 TMO6000 SYNC7 BIN2 B601 VERIFY1 LOCKED 1000000 A=OK")
+    manual = "J6ACK5 2 8 42 60000 5010 1 1 400 14000 10000 100 0 30"
+    lost = "J6ACK5 5 18 78 110000 5030 1 1 500 14000 10000 200 1 50000"
+    assert parse_ack(manual)["trigger_to_ack_us"] == 500
+    assert parse_ack(lost, lease=True)["trigger_to_ack_us"] == 700
+    for bad in (manual, lost.replace("200 1", "200 0"), lost.replace("50000", "49999"),
+                lost.replace("200 1", "4500 1"), lost.replace("1 1 500", "1 0 500")):
+        with pytest.raises(RuntimeError):
+            parse_ack(bad, lease=True)
+
+
+def test_j6_stall_requires_ack_during_pause() -> None:
+    from b601_studio.backend.t2can_shadow import parse_ack
+
+    line = "J6ACK6 5 4 18 72000 5010 1 1 410 14000 10000 300 2 15000 37000"
+    assert parse_ack(line, stall=True)["last_tick_to_ack_us"] == 15710
+    for bad in (line.replace("37000", "15710"), line.replace("300 2", "300 1"),
+                line.replace("1 1 410", "1 0 410"), line.replace("15000", "50000")):
+        with pytest.raises(RuntimeError):
+            parse_ack(bad, stall=True)
+    with pytest.raises(RuntimeError):
+        parse_ack(line, lease=True)
